@@ -2,9 +2,12 @@ import type { Metadata, Viewport } from "next";
 import localFont from "next/font/local";
 import { BRAND_PIGMENTS } from "@/lib/visualizer/types";
 import "./globals.css";
+import "./studio.css";
+import "./sequence.css";
+import "./library.css";
 
 const display = localFont({
-  src: "./fonts/Unbounded-Variable.ttf",
+  src: "./fonts/Unbounded-Variable.woff2",
   variable: "--font-unbounded",
   declarations: [{ prop: "font-family", value: "Unbounded" }],
   weight: "400 600",
@@ -14,8 +17,8 @@ const display = localFont({
 
 const mono = localFont({
   src: [
-    { path: "./fonts/DMMono-Regular.ttf", weight: "400", style: "normal" },
-    { path: "./fonts/DMMono-Medium.ttf", weight: "500", style: "normal" },
+    { path: "./fonts/DMMono-Regular.woff2", weight: "400", style: "normal" },
+    { path: "./fonts/DMMono-Medium.woff2", weight: "500", style: "normal" },
   ],
   variable: "--font-dm-mono",
   declarations: [{ prop: "font-family", value: "DM Mono" }],
@@ -24,8 +27,10 @@ const mono = localFont({
 
 export const metadata: Metadata = {
   title: "AV/01 — Audio Visualizer",
+  metadataBase: new URL("https://my-audio-visualizer-tz37.vercel.app"),
+  other: process.env.VERCEL_GIT_COMMIT_SHA ? { "av01-revision": process.env.VERCEL_GIT_COMMIT_SHA } : {},
   description:
-    "A local-first signal instrument with five scientifically grounded audio views and controlled reference signals.",
+    "Play six original tracks, paste a direct audio link or open your own music. Turn sound into a film with five reactive scenes and an editable timeline.",
   applicationName: "AV/01 Audio Visualizer",
   keywords: [
     "audio visualizer",
@@ -39,14 +44,20 @@ export const metadata: Metadata = {
   category: "music",
   openGraph: {
     title: "AV/01 — Five views. One signal.",
-    description: "A real-time visual instrument with controlled, locally generated audio references.",
+    description: "Play your music, choreograph five reactive scenes and render a film on your device.",
     type: "website",
+    images: [{
+      url: "/av01-prism.png",
+      width: 1586,
+      height: 992,
+      alt: "Undertow playing in AV/01 with a violet and blue shell of particles",
+    }],
   },
 };
 
 export const viewport: Viewport = {
-  colorScheme: "light dark",
-  themeColor: BRAND_PIGMENTS.reference,
+  colorScheme: "dark",
+  themeColor: BRAND_PIGMENTS.background,
   width: "device-width",
   initialScale: 1,
 };

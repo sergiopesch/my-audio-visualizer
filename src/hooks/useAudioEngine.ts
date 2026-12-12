@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
+import { buildSoundMap, type SoundMap } from "../lib/audio/sound-map";
 
 export type AudioSourceMode = "none" | "file" | "system" | "microphone";
 /** Concise compatibility alias used by studio components. */
@@ -37,12 +38,22 @@ export interface UseAudioEngineResult {
   readonly status: AudioEngineStatus;
   readonly hasSource: boolean;
   readonly file: File | null;
+  /** The current file at call time, including immediately after a successful load. */
+  readonly getSourceFile: () => File | null;
   readonly fileName: string | null;
   readonly duration: number;
   readonly currentTime: number;
   readonly isPlaying: boolean;
+  /** File monitoring only. Analysis and recording always receive the original signal. */
+  readonly volume: number;
+  readonly setVolume: (volume: number) => void;
+  readonly dismissError: () => void;
+  /** Call during a user gesture, before awaiting work such as track synthesis. */
+  readonly primeAudio: () => Promise<boolean>;
   /** Normalized decoded-audio peaks, one value per overview bucket, in the 0..1 range. */
   readonly waveformPeaks: number[];
+  /** Sampled power balance and suggested scene cuts for the current file. */
+  readonly soundMap: SoundMap | null;
   readonly error: string | null;
   /** The raw, audio-only system or microphone input stream. */
   readonly liveStream: MediaStream | null;
@@ -51,7 +62,7 @@ export interface UseAudioEngineResult {
   /** Decoded AudioBuffer shape for files, or reported graph shape for live capture. */
   readonly sourceDetails: AudioSourceDetails | null;
   readonly isLive: boolean;
-  /** Web Audio's recording output. This is intentionally not HTMLMediaElement.captureStream(). */
+  /** Web Audio's recording output, created on demand by getCaptureStream. */
   readonly captureStream: MediaStream | null;
   readonly loadFile: (file: File) => Promise<boolean>;
   readonly startSystemCapture: () => Promise<boolean>;
@@ -76,7 +87,9 @@ interface EngineState {
   duration: number;
   currentTime: number;
   isPlaying: boolean;
+  volume: number;
   waveformPeaks: number[];
+  soundMap: SoundMap | null;
   error: string | null;
   liveStream: MediaStream | null;
   captureSettings: AudioCaptureSettings | null;
@@ -95,7 +108,7 @@ const MAX_AUDIO_FILE_BYTES = 128 * 1024 * 1024;
 const MAX_DECODED_PCM_BYTES = 512 * 1024 * 1024;
 const MAX_DECODED_DURATION_SECONDS = 30 * 60;
 const METADATA_PROBE_TIMEOUT_MS = 8_000;
-const WAVEFORM_YIELD_INTERVAL = 128;
+const WAVEFORM_TIME_SLICE_MS = 8;
 const EMPTY_WAVEFORM: number[] = [];
 const AUDIO_FILE_EXTENSION =
   /\.(?:aac|aif|aiff|alac|amr|caf|flac|m4a|m4b|mp3|mp4|oga|ogg|opus|wav|wave|webm)$/i;
@@ -116,7 +129,9 @@ function createInitialState(): EngineState {
     duration: 0,
     currentTime: 0,
     isPlaying: false,
+    volume: 0.7,
     waveformPeaks: EMPTY_WAVEFORM,
+    soundMap: null,
     error: null,
     liveStream: null,
     captureSettings: null,
@@ -238,8 +253,8 @@ function yieldToMainThread(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-async function probeAudioDuration(objectUrl: string): Promise<number | null> {
-  if (typeof Audio === "undefined") return null;
+async function probeAudioDuration(objectUrl: string, signal: AbortSignal): Promise<number | null> {
+  if (typeof Audio === "undefined" || signal.aborted) return null;
 
   return new Promise((resolve) => {
     const probe = new Audio();
@@ -248,6 +263,7 @@ async function probeAudioDuration(objectUrl: string): Promise<number | null> {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
+      signal.removeEventListener("abort", onError);
       probe.removeEventListener("loadedmetadata", onLoadedMetadata);
       probe.removeEventListener("error", onError);
       probe.removeAttribute("src");
@@ -264,6 +280,7 @@ async function probeAudioDuration(objectUrl: string): Promise<number | null> {
     const onError = (): void => finish(null);
     const timeout = setTimeout(() => finish(null), METADATA_PROBE_TIMEOUT_MS);
 
+    signal.addEventListener("abort", onError, { once: true });
     probe.preload = "metadata";
     probe.addEventListener("loadedmetadata", onLoadedMetadata);
     probe.addEventListener("error", onError);
@@ -287,6 +304,7 @@ async function buildWaveformPeaks(
   const bucketCount = Math.min(WAVEFORM_BUCKETS, audioBuffer.length);
   const peaks = new Array<number>(bucketCount).fill(0);
   let globalPeak = 0;
+  let lastYield = performance.now();
 
   for (let channel = 0; channel < audioBuffer.numberOfChannels; channel += 1) {
     const samples = audioBuffer.getChannelData(channel);
@@ -305,9 +323,12 @@ async function buildWaveformPeaks(
       peaks[bucket] = Math.min(1, peak);
       if (peaks[bucket] > globalPeak) globalPeak = peaks[bucket];
 
-      if ((bucket + 1) % WAVEFORM_YIELD_INTERVAL === 0) {
-        if (shouldAbort()) return null;
+      // Avoid scheduling sixteen timers for even the shortest stereo clips.
+      // Give longer scans a bounded slice and let queued source changes win.
+      if (bucket % 32 === 31 && performance.now() - lastYield >= WAVEFORM_TIME_SLICE_MS) {
         await yieldToMainThread();
+        if (shouldAbort()) return null;
+        lastYield = performance.now();
       }
     }
   }
@@ -363,12 +384,14 @@ export function useAudioEngine(): UseAudioEngineResult {
   );
 
   const objectUrlRef = useRef<string | null>(null);
+  const metadataProbeRef = useRef<AbortController | null>(null);
   const fileLoadQueueRef = useRef<Promise<void>>(Promise.resolve());
   const audioEventElementRef = useRef<HTMLAudioElement | null>(null);
   const audioEventCleanupRef = useRef<(() => void) | null>(null);
 
   const liveSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const liveStreamRef = useRef<MediaStream | null>(null);
+  const pendingLiveStreamRef = useRef<MediaStream | null>(null);
   const liveEventCleanupRef = useRef<(() => void) | null>(null);
   const liveElapsedRef = useRef(0);
   const liveResumedAtRef = useRef<number | null>(null);
@@ -379,8 +402,13 @@ export function useAudioEngine(): UseAudioEngineResult {
     if (mountedRef.current) setState(nextState);
   }, []);
 
-  const invalidatePendingOperation = useCallback((): void => {
-    operationRef.current += 1;
+  const invalidatePendingOperation = useCallback((): number => {
+    metadataProbeRef.current?.abort();
+    metadataProbeRef.current = null;
+    // A permission prompt may have completed while Web Audio is still suspended.
+    stopStream(pendingLiveStreamRef.current);
+    pendingLiveStreamRef.current = null;
+    return ++operationRef.current;
   }, []);
 
   const invalidatePendingTransport = useCallback((): void => {
@@ -406,8 +434,20 @@ export function useAudioEngine(): UseAudioEngineResult {
     if (!context || !monitor) return;
 
     monitor.gain.cancelScheduledValues(context.currentTime);
-    monitor.gain.setValueAtTime(enabled ? 1 : 0, context.currentTime);
+    monitor.gain.setValueAtTime(enabled ? stateRef.current.volume : 0, context.currentTime);
   }, []);
+
+  const setVolume = useCallback((value: number): void => {
+    if (!Number.isFinite(value)) return;
+    const volume = clamp(value, 0, 1);
+    updateState({ volume });
+
+    // Only ramp user adjustments. Switching to a live source must mute immediately.
+    const monitor = monitorGainRef.current;
+    if (monitor && stateRef.current.sourceMode === "file") {
+      monitor.gain.setTargetAtTime(volume, monitor.context.currentTime, 0.01);
+    }
+  }, [updateState]);
 
   const teardownCaptureDestination = useCallback((): void => {
     captureTrackCleanupRef.current?.();
@@ -503,46 +543,27 @@ export function useAudioEngine(): UseAudioEngineResult {
     return context;
   }, [freezeLiveClock, invalidatePendingTransport, updateState]);
 
-  const ensureCaptureDestination = useCallback(
-    (providedContext?: AudioContext): MediaStreamAudioDestinationNode => {
-      const context = providedContext ?? ensureCoreGraph();
-      const existingDestination = captureDestinationRef.current;
-      const destinationIsUsable = existingDestination?.stream
-        .getAudioTracks()
-        .some((track) => track.readyState === "live");
-
-      if (existingDestination && !destinationIsUsable) teardownCaptureDestination();
-
-      let destination = captureDestinationRef.current;
-      if (!destination) {
-        destination = context.createMediaStreamDestination();
-        analyserRef.current!.connect(destination);
-        captureDestinationRef.current = destination;
-        const outputTrack = destination.stream.getAudioTracks()[0];
-        if (outputTrack) {
-          const observedDestination = destination;
-          const onOutputEnded = (): void => {
-            if (captureDestinationRef.current !== observedDestination) return;
-            captureTrackCleanupRef.current?.();
-            captureTrackCleanupRef.current = null;
-            if (analyserRef.current) {
-              safelyDisconnect(analyserRef.current, observedDestination);
-            }
-            captureDestinationRef.current = null;
-            updateState({ captureStream: null });
-          };
-          outputTrack.addEventListener("ended", onOutputEnded);
-          captureTrackCleanupRef.current = (): void => {
-            outputTrack.removeEventListener("ended", onOutputEnded);
-          };
-        }
-        updateState({ captureStream: destination.stream });
+  const primeAudio = useCallback(async (): Promise<boolean> => {
+    const operation = operationRef.current;
+    try {
+      const context = ensureCoreGraph();
+      if (context.state !== "running") await context.resume();
+      if (!mountedRef.current || operation !== operationRef.current) return false;
+      if (context.state !== "running") {
+        throw new AudioEngineOperationError("The Web Audio engine remained interrupted.");
       }
-
-      return destination;
-    },
-    [ensureCoreGraph, teardownCaptureDestination, updateState],
-  );
+      updateState({ error: null });
+      return true;
+    } catch (error) {
+      if (mountedRef.current && operation === operationRef.current) {
+        updateState({
+          status: stateRef.current.sourceMode === "none" ? "error" : stateRef.current.status,
+          error: describePlaybackError(error),
+        });
+      }
+      return false;
+    }
+  }, [ensureCoreGraph, updateState]);
 
   const getOrCreateMediaElementSource = useCallback(
     (audioElement: HTMLAudioElement): MediaElementAudioSourceNode => {
@@ -584,6 +605,85 @@ export function useAudioEngine(): UseAudioEngineResult {
     audioEventCleanupRef.current = null;
     audioEventElementRef.current = null;
   }, []);
+
+  const clearFileResources = useCallback((): void => {
+    stopPauseEventPendingRef.current = false;
+    // React can clear audioRef before passive unmount cleanup runs.
+    const audioElement = audioEventElementRef.current ?? audioRef.current;
+    detachAudioEvents();
+
+    if (audioElement) {
+      audioElement.pause();
+      audioElement.removeAttribute("src");
+      try {
+        audioElement.load();
+      } catch {
+        // The element may already be detached during final unmount cleanup.
+      }
+    }
+
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+  }, [detachAudioEvents]);
+
+  const releaseLiveStream = useCallback((): void => {
+    freezeLiveClock();
+    liveEventCleanupRef.current?.();
+    liveEventCleanupRef.current = null;
+
+    const source = liveSourceRef.current;
+    if (source) {
+      if (activeSourceRef.current === source) disconnectActiveSource();
+      else safelyDisconnect(source);
+    }
+    liveSourceRef.current = null;
+
+    stopStream(liveStreamRef.current);
+    liveStreamRef.current = null;
+    updateState({ liveStream: null });
+  }, [disconnectActiveSource, freezeLiveClock, updateState]);
+
+  const clearCurrentSource = useCallback((error: string | null = null): void => {
+    invalidatePendingTransport();
+    disconnectActiveSource();
+    releaseLiveStream();
+    clearFileResources();
+    setMonitorEnabled(false);
+    teardownCaptureDestination();
+    liveElapsedRef.current = 0;
+    liveResumedAtRef.current = null;
+    updateState({
+      ...createInitialState(),
+      volume: stateRef.current.volume,
+      status: error ? "error" : "idle",
+      error,
+    });
+  }, [
+    clearFileResources,
+    disconnectActiveSource,
+    invalidatePendingTransport,
+    releaseLiveStream,
+    setMonitorEnabled,
+    teardownCaptureDestination,
+    updateState,
+  ]);
+
+  const handleSourceFailure = useCallback((
+    message: string,
+    replacing: boolean,
+    previousStatus: AudioEngineStatus,
+  ): void => {
+    // Before committing, a decode or permission failure can leave the previous
+    // source playing. Once disconnected, it is no longer safe to advertise it.
+    if (replacing || stateRef.current.sourceMode === "none") {
+      clearCurrentSource(message);
+      return;
+    }
+    const { status } = stateRef.current;
+    updateState({ status: status === "loading" ? previousStatus : status, error: message });
+  }, [clearCurrentSource, updateState]);
 
   const attachAudioEvents = useCallback(
     (audioElement: HTMLAudioElement): void => {
@@ -631,11 +731,7 @@ export function useAudioEngine(): UseAudioEngineResult {
 
       const onError = (): void => {
         if (stateRef.current.sourceMode !== "file") return;
-        updateState({
-          isPlaying: false,
-          status: "error",
-          error: describeMediaElementError(audioElement.error),
-        });
+        clearCurrentSource(describeMediaElementError(audioElement.error));
       };
 
       audioElement.addEventListener("loadedmetadata", onDurationChange);
@@ -657,75 +753,7 @@ export function useAudioEngine(): UseAudioEngineResult {
         audioElement.removeEventListener("error", onError);
       };
     },
-    [detachAudioEvents, updateState],
-  );
-
-  const clearFileResources = useCallback((): void => {
-    stopPauseEventPendingRef.current = false;
-    detachAudioEvents();
-
-    const audioElement = audioRef.current;
-    if (audioElement) {
-      audioElement.pause();
-      audioElement.removeAttribute("src");
-      try {
-        audioElement.load();
-      } catch {
-        // The element may already be detached during final unmount cleanup.
-      }
-    }
-
-    if (objectUrlRef.current) {
-      URL.revokeObjectURL(objectUrlRef.current);
-      objectUrlRef.current = null;
-    }
-  }, [detachAudioEvents]);
-
-  const releaseLiveStream = useCallback((): void => {
-    freezeLiveClock();
-    liveEventCleanupRef.current?.();
-    liveEventCleanupRef.current = null;
-
-    const source = liveSourceRef.current;
-    if (source) {
-      if (activeSourceRef.current === source) disconnectActiveSource();
-      else safelyDisconnect(source);
-    }
-    liveSourceRef.current = null;
-
-    stopStream(liveStreamRef.current);
-    liveStreamRef.current = null;
-    updateState({ liveStream: null });
-  }, [disconnectActiveSource, freezeLiveClock, updateState]);
-
-  const finishLiveStream = useCallback(
-    (stream: MediaStream): void => {
-      if (liveStreamRef.current !== stream) return;
-      invalidatePendingTransport();
-      releaseLiveStream();
-      setMonitorEnabled(false);
-      teardownCaptureDestination();
-      liveElapsedRef.current = 0;
-      liveResumedAtRef.current = null;
-      updateState({
-        sourceMode: "none",
-        status: "idle",
-        duration: 0,
-        currentTime: 0,
-        isPlaying: false,
-        error: null,
-        liveStream: null,
-        captureSettings: null,
-        sourceDetails: null,
-      });
-    },
-    [
-      invalidatePendingTransport,
-      releaseLiveStream,
-      setMonitorEnabled,
-      teardownCaptureDestination,
-      updateState,
-    ],
+    [clearCurrentSource, detachAudioEvents, updateState],
   );
 
   const attachLiveEndEvents = useCallback(
@@ -735,7 +763,7 @@ export function useAudioEngine(): UseAudioEngineResult {
 
       const onEnded = (): void => {
         const hasActiveTrack = audioTracks.some((track) => track.readyState === "live");
-        if (!hasActiveTrack) finishLiveStream(stream);
+        if (!hasActiveTrack && liveStreamRef.current === stream) clearCurrentSource();
       };
 
       audioTracks.forEach((track) => track.addEventListener("ended", onEnded));
@@ -743,12 +771,12 @@ export function useAudioEngine(): UseAudioEngineResult {
         audioTracks.forEach((track) => track.removeEventListener("ended", onEnded));
       };
     },
-    [finishLiveStream],
+    [clearCurrentSource],
   );
 
   const loadFile = useCallback(
     async (file: File): Promise<boolean> => {
-      const operation = ++operationRef.current;
+      const operation = invalidatePendingOperation();
       invalidatePendingTransport();
       const previousMode = stateRef.current.sourceMode;
       const previousStatus = restorableTransportStatus(stateRef.current);
@@ -772,6 +800,7 @@ export function useAudioEngine(): UseAudioEngineResult {
 
       updateState({ status: "loading", error: null });
       let nextUrl: string | null = null;
+      let replacing = false;
       let releaseQueueTurn = (): void => undefined;
       const queueTurn = new Promise<void>((resolve) => {
         releaseQueueTurn = resolve;
@@ -789,7 +818,10 @@ export function useAudioEngine(): UseAudioEngineResult {
         const context = ensureCoreGraph();
         nextUrl = URL.createObjectURL(file);
 
-        const probedDuration = await probeAudioDuration(nextUrl);
+        const probe = new AbortController();
+        metadataProbeRef.current = probe;
+        const probedDuration = await probeAudioDuration(nextUrl, probe.signal);
+        if (metadataProbeRef.current === probe) metadataProbeRef.current = null;
         if (operation !== operationRef.current || !mountedRef.current) return false;
         if (
           probedDuration !== null &&
@@ -821,23 +853,18 @@ export function useAudioEngine(): UseAudioEngineResult {
           );
         }
 
-        const waveformPeaks = await buildWaveformPeaks(
-          decodedAudio,
-          () => operation !== operationRef.current || !mountedRef.current,
-        );
-
-        if (
-          waveformPeaks === null ||
-          operation !== operationRef.current ||
-          !mountedRef.current
-        ) {
-          return false;
-        }
+        const cancelled = () => operation !== operationRef.current || !mountedRef.current;
+        const waveformPeaks = await buildWaveformPeaks(decodedAudio, cancelled);
+        if (waveformPeaks === null || cancelled()) return false;
+        // A failed optional profile must never block playback of a decoded file.
+        const soundMap = await buildSoundMap(decodedAudio, cancelled).catch(() => null);
+        if (cancelled()) return false;
 
         const mediaElementSource = getOrCreateMediaElementSource(audioElement);
-        ensureCaptureDestination(context);
 
+        replacing = true;
         invalidatePendingTransport();
+        teardownCaptureDestination();
         disconnectActiveSource();
         releaseLiveStream();
         clearFileResources();
@@ -864,6 +891,7 @@ export function useAudioEngine(): UseAudioEngineResult {
           currentTime: 0,
           isPlaying: false,
           waveformPeaks,
+          soundMap,
           error: null,
           liveStream: null,
           captureSettings: null,
@@ -875,21 +903,11 @@ export function useAudioEngine(): UseAudioEngineResult {
         return true;
       } catch (error) {
         if (operation === operationRef.current && mountedRef.current) {
-          const priorSourceStillActive =
-            previousMode !== "none" && stateRef.current.sourceMode === previousMode;
-          if (!priorSourceStillActive) teardownCaptureDestination();
           const message =
             error instanceof AudioEngineOperationError
               ? error.message
               : "The browser could not decode this audio file. It may be corrupt or use an unsupported codec.";
-          updateState({
-            status: priorSourceStillActive
-              ? stateRef.current.status === "loading"
-                ? previousStatus
-                : stateRef.current.status
-              : "error",
-            error: message,
-          });
+          handleSourceFailure(message, replacing, previousStatus);
         }
         return false;
       } finally {
@@ -901,9 +919,10 @@ export function useAudioEngine(): UseAudioEngineResult {
       attachAudioEvents,
       clearFileResources,
       disconnectActiveSource,
-      ensureCaptureDestination,
       ensureCoreGraph,
       getOrCreateMediaElementSource,
+      handleSourceFailure,
+      invalidatePendingOperation,
       invalidatePendingTransport,
       releaseLiveStream,
       setMonitorEnabled,
@@ -914,32 +933,23 @@ export function useAudioEngine(): UseAudioEngineResult {
 
   const beginLiveCapture = useCallback(
     async (mode: LiveSourceMode, createStream: StreamFactory): Promise<boolean> => {
-      const operation = ++operationRef.current;
+      const operation = invalidatePendingOperation();
       invalidatePendingTransport();
-      const previousMode = stateRef.current.sourceMode;
       const previousStatus = restorableTransportStatus(stateRef.current);
       updateState({ status: "loading", error: null });
 
       let requestedStream: MediaStream | null = null;
       let audioOnlyStream: MediaStream | null = null;
-      let activated = false;
+      let replacing = false;
 
       try {
         const context = ensureCoreGraph();
-        const streamPromise = createStream();
-        const resumePromise = context.state !== "running" ? context.resume() : Promise.resolve();
-        const [streamResult] = await Promise.allSettled([
-          streamPromise,
-          resumePromise,
-        ]);
+        // Start both requests in the click task. If resuming hangs, track
+        // ownership must still be established as soon as capture is granted.
+        const resume = context.state !== "running" ? context.resume().catch(() => {}) : null;
+        requestedStream = await createStream();
 
-        if (streamResult.status === "rejected") throw streamResult.reason;
-        requestedStream = streamResult.value;
-
-        if (operation !== operationRef.current || !mountedRef.current) {
-          stopStream(requestedStream);
-          return false;
-        }
+        if (operation !== operationRef.current || !mountedRef.current) return false;
 
         const audioTracks = requestedStream
           .getAudioTracks()
@@ -953,41 +963,31 @@ export function useAudioEngine(): UseAudioEngineResult {
         }
 
         audioOnlyStream = new MediaStream(audioTracks);
+        pendingLiveStreamRef.current = audioOnlyStream;
         const actualTrackSettings = audioTracks[0]?.getSettings();
         // Display capture usually requires video. It is no longer needed after
         // the audio tracks have been safely copied into an audio-only stream.
         requestedStream.getVideoTracks().forEach((track) => track.stop());
 
         const source = context.createMediaStreamSource(audioOnlyStream);
-        if (operation !== operationRef.current || !mountedRef.current) {
-          stopStream(audioOnlyStream);
-          return false;
-        }
 
         // The permission chooser can remain open long enough for Safari or the
         // OS to interrupt a context that resumed at the beginning of the click.
         // Revalidate immediately before connecting and publishing the source.
+        if (context.state !== "running") await resume;
+        if (operation !== operationRef.current || !mountedRef.current) return false;
+        if (context.state !== "running") await context.resume();
+        if (operation !== operationRef.current || !mountedRef.current) return false;
         if (context.state !== "running") {
-          try {
-            await context.resume();
-          } catch {
-            throw new AudioEngineOperationError("The browser could not start the Web Audio engine.");
-          }
+          throw new AudioEngineOperationError("The Web Audio engine remained interrupted.");
         }
-        if (
-          operation !== operationRef.current ||
-          !mountedRef.current ||
-          context.state !== "running"
-        ) {
-          stopStream(audioOnlyStream);
-          if (context.state !== "running") {
-            throw new AudioEngineOperationError("The Web Audio engine remained interrupted.");
-          }
-          return false;
+        if (!audioTracks.some((track) => track.readyState === "live")) {
+          throw new AudioEngineOperationError("The live audio source ended before capture started.");
         }
 
-        ensureCaptureDestination(context);
+        replacing = true;
         invalidatePendingTransport();
+        teardownCaptureDestination();
         disconnectActiveSource();
         releaseLiveStream();
         clearFileResources();
@@ -1001,7 +1001,7 @@ export function useAudioEngine(): UseAudioEngineResult {
 
         liveElapsedRef.current = 0;
         liveResumedAtRef.current = nowSeconds();
-        activated = true;
+        pendingLiveStreamRef.current = null;
         updateState({
           sourceMode: mode,
           status: "capturing",
@@ -1011,6 +1011,7 @@ export function useAudioEngine(): UseAudioEngineResult {
           currentTime: 0,
           isPlaying: true,
           waveformPeaks: EMPTY_WAVEFORM,
+          soundMap: null,
           error: null,
           liveStream: audioOnlyStream,
           captureSettings: actualTrackSettings
@@ -1030,32 +1031,22 @@ export function useAudioEngine(): UseAudioEngineResult {
         });
         return true;
       } catch (error) {
-        if (!activated) {
-          stopStream(audioOnlyStream);
-          stopStream(requestedStream);
-        }
         if (operation === operationRef.current && mountedRef.current) {
-          const priorSourceStillActive =
-            previousMode !== "none" && stateRef.current.sourceMode === previousMode;
-          if (!priorSourceStillActive) teardownCaptureDestination();
-          updateState({
-            status: priorSourceStillActive
-              ? stateRef.current.status === "loading"
-                ? previousStatus
-                : stateRef.current.status
-              : "error",
-            error: describeCaptureError(error, mode),
-          });
+          handleSourceFailure(describeCaptureError(error, mode), replacing, previousStatus);
         }
         return false;
+      } finally {
+        if (!audioOnlyStream || audioOnlyStream !== liveStreamRef.current) stopStream(requestedStream);
+        if (pendingLiveStreamRef.current === audioOnlyStream) pendingLiveStreamRef.current = null;
       }
     },
     [
       attachLiveEndEvents,
       clearFileResources,
       disconnectActiveSource,
-      ensureCaptureDestination,
       ensureCoreGraph,
+      handleSourceFailure,
+      invalidatePendingOperation,
       invalidatePendingTransport,
       releaseLiveStream,
       setMonitorEnabled,
@@ -1070,7 +1061,7 @@ export function useAudioEngine(): UseAudioEngineResult {
       !navigator.mediaDevices ||
       typeof navigator.mediaDevices.getDisplayMedia !== "function"
     ) {
-      ++operationRef.current;
+      invalidatePendingOperation();
       invalidatePendingTransport();
       updateState({
         status:
@@ -1085,7 +1076,7 @@ export function useAudioEngine(): UseAudioEngineResult {
     return beginLiveCapture("system", () =>
       navigator.mediaDevices.getDisplayMedia({ video: true, audio: true }),
     );
-  }, [beginLiveCapture, invalidatePendingTransport, updateState]);
+  }, [beginLiveCapture, invalidatePendingOperation, invalidatePendingTransport, updateState]);
 
   const startMicrophone = useCallback(async (): Promise<boolean> => {
     if (
@@ -1093,7 +1084,7 @@ export function useAudioEngine(): UseAudioEngineResult {
       !navigator.mediaDevices ||
       typeof navigator.mediaDevices.getUserMedia !== "function"
     ) {
-      ++operationRef.current;
+      invalidatePendingOperation();
       invalidatePendingTransport();
       updateState({
         status:
@@ -1121,7 +1112,7 @@ export function useAudioEngine(): UseAudioEngineResult {
         },
       }),
     );
-  }, [beginLiveCapture, invalidatePendingTransport, updateState]);
+  }, [beginLiveCapture, invalidatePendingOperation, invalidatePendingTransport, updateState]);
 
   const play = useCallback(async (): Promise<boolean> => {
     const transportOperation = ++transportOperationRef.current;
@@ -1147,7 +1138,6 @@ export function useAudioEngine(): UseAudioEngineResult {
 
     try {
       const context = ensureCoreGraph();
-      ensureCaptureDestination(context);
 
       if (mode === "file") {
         const audioElement = audioRef.current;
@@ -1222,7 +1212,6 @@ export function useAudioEngine(): UseAudioEngineResult {
   }, [
     attachAudioEvents,
     disconnectActiveSource,
-    ensureCaptureDestination,
     ensureCoreGraph,
     getOrCreateMediaElementSource,
     setMonitorEnabled,
@@ -1257,11 +1246,9 @@ export function useAudioEngine(): UseAudioEngineResult {
   }, [pause, play]);
 
   const stop = useCallback((): void => {
-    ++operationRef.current;
-    invalidatePendingTransport();
-    const mode = stateRef.current.sourceMode;
-
-    if (mode === "file") {
+    invalidatePendingOperation();
+    if (stateRef.current.sourceMode === "file") {
+      invalidatePendingTransport();
       const audioElement = audioRef.current;
       if (audioElement && !audioElement.paused) stopPauseEventPendingRef.current = true;
       audioElement?.pause();
@@ -1276,34 +1263,8 @@ export function useAudioEngine(): UseAudioEngineResult {
       return;
     }
 
-    if (mode === "system" || mode === "microphone") {
-      releaseLiveStream();
-      setMonitorEnabled(false);
-      teardownCaptureDestination();
-      liveElapsedRef.current = 0;
-      liveResumedAtRef.current = null;
-      updateState({
-        sourceMode: "none",
-        status: "idle",
-        duration: 0,
-        currentTime: 0,
-        isPlaying: false,
-        error: null,
-        liveStream: null,
-        captureSettings: null,
-        sourceDetails: null,
-      });
-      return;
-    }
-
-    updateState({ status: "idle", currentTime: 0, isPlaying: false, error: null });
-  }, [
-    invalidatePendingTransport,
-    releaseLiveStream,
-    setMonitorEnabled,
-    teardownCaptureDestination,
-    updateState,
-  ]);
+    clearCurrentSource();
+  }, [clearCurrentSource, invalidatePendingOperation, invalidatePendingTransport, updateState]);
 
   const seek = useCallback(
     (timeSeconds: number): void => {
@@ -1327,32 +1288,16 @@ export function useAudioEngine(): UseAudioEngineResult {
   );
 
   const reset = useCallback((): void => {
-    ++operationRef.current;
-    invalidatePendingTransport();
-    disconnectActiveSource();
-    releaseLiveStream();
-    clearFileResources();
-    setMonitorEnabled(false);
-    teardownCaptureDestination();
+    invalidatePendingOperation();
+    // Retain the context and source-node cache until unmount. A media element
+    // cannot be attached to a second MediaElementAudioSourceNode after reset.
+    clearCurrentSource();
+  }, [clearCurrentSource, invalidatePendingOperation]);
 
-    liveElapsedRef.current = 0;
-    liveResumedAtRef.current = null;
-
-    // A MediaElementAudioSourceNode can only be created once for a given
-    // element. Keep this context and source-node cache alive across reset, and
-    // perform the hard close only when the hook unmounts. Disconnecting every
-    // input keeps the reset graph silent without a suspend/resume race.
-
-    updateState(createInitialState());
-  }, [
-    clearFileResources,
-    disconnectActiveSource,
-    invalidatePendingTransport,
-    releaseLiveStream,
-    setMonitorEnabled,
-    teardownCaptureDestination,
-    updateState,
-  ]);
+  const getSourceFile = useCallback((): File | null => {
+    const { sourceMode, file } = stateRef.current;
+    return sourceMode === "file" ? file : null;
+  }, []);
 
   const getPlaybackTime = useCallback((): number => {
     const mode = stateRef.current.sourceMode;
@@ -1374,8 +1319,34 @@ export function useAudioEngine(): UseAudioEngineResult {
   const getCaptureStream = useCallback((): MediaStream | null => {
     if (stateRef.current.sourceMode === "none") return null;
     try {
-      return ensureCaptureDestination().stream;
+      // Recording is optional. Playback and analysis don't need an extra
+      // output track or a browser that implements MediaStream destinations.
+      const context = ensureCoreGraph();
+      const existing = captureDestinationRef.current;
+      if (existing?.stream.getAudioTracks()[0]?.readyState === "live") {
+        return existing.stream;
+      }
+      if (existing) teardownCaptureDestination();
+      if (typeof context.createMediaStreamDestination !== "function") {
+        throw new AudioEngineOperationError("This browser cannot record the audio output.");
+      }
+
+      const destination = context.createMediaStreamDestination();
+      captureDestinationRef.current = destination;
+      const track = destination.stream.getAudioTracks()[0];
+      if (track?.readyState !== "live") {
+        throw new AudioEngineOperationError("The recording output has no active audio track.");
+      }
+      analyserRef.current!.connect(destination);
+      const onEnded = (): void => {
+        if (captureDestinationRef.current === destination) teardownCaptureDestination();
+      };
+      track.addEventListener("ended", onEnded);
+      captureTrackCleanupRef.current = () => track.removeEventListener("ended", onEnded);
+      updateState({ captureStream: destination.stream });
+      return destination.stream;
     } catch (error) {
+      teardownCaptureDestination();
       updateState({
         error:
           error instanceof AudioEngineOperationError
@@ -1384,7 +1355,7 @@ export function useAudioEngine(): UseAudioEngineResult {
       });
       return null;
     }
-  }, [ensureCaptureDestination, updateState]);
+  }, [ensureCoreGraph, teardownCaptureDestination, updateState]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1395,13 +1366,7 @@ export function useAudioEngine(): UseAudioEngineResult {
     return (): void => {
       mountedRef.current = false;
       invalidatePendingOperation();
-      invalidatePendingTransport();
-
-      disconnectActiveSource();
-      releaseLiveStream();
-      clearFileResources();
-      setMonitorEnabled(false);
-      teardownCaptureDestination();
+      clearCurrentSource();
 
       const analyser = analyserRef.current;
       const monitor = monitorGainRef.current;
@@ -1418,17 +1383,8 @@ export function useAudioEngine(): UseAudioEngineResult {
       const context = audioContextRef.current;
       audioContextRef.current = null;
       if (context && context.state !== "closed") void context.close().catch(() => undefined);
-      stateRef.current = createInitialState();
     };
-  }, [
-    clearFileResources,
-    disconnectActiveSource,
-    invalidatePendingOperation,
-    invalidatePendingTransport,
-    releaseLiveStream,
-    setMonitorEnabled,
-    teardownCaptureDestination,
-  ]);
+  }, [clearCurrentSource, invalidatePendingOperation]);
 
   const isLive = state.sourceMode === "system" || state.sourceMode === "microphone";
 
@@ -1439,11 +1395,17 @@ export function useAudioEngine(): UseAudioEngineResult {
     status: state.status,
     hasSource: state.sourceMode !== "none",
     file: state.file,
+    getSourceFile,
     fileName: state.fileName,
     duration: state.duration,
     currentTime: state.currentTime,
     isPlaying: state.isPlaying,
+    volume: state.volume,
+    setVolume,
+    dismissError: () => updateState({error: null}),
+    primeAudio,
     waveformPeaks: state.waveformPeaks,
+    soundMap: state.soundMap,
     error: state.error,
     liveStream: state.liveStream,
     captureSettings: state.captureSettings,

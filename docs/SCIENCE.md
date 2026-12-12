@@ -29,7 +29,7 @@ The five mappings are authored visual interpretations. The papers below establis
 
 ## What the scientific differentiator establishes
 
-The differentiator is **representation-level separation**. Each scene declares a non-overlapping `FeatureFrame` family, WebGL contract tests prohibit cross-scene evidence access, and the Canvas fallback is reviewed against the same ownership map. The renderer contains no autonomous clock, procedural noise or random grain that could manufacture motion independently of the declared evidence.
+The differentiator is **representation-level separation**. Each scene declares a non-overlapping `FeatureFrame` family, WebGL contract tests prohibit cross-scene evidence access, and the Canvas fallback is reviewed against the same ownership map. The Analysis renderer contains no autonomous clock, procedural noise or random grain that could manufacture motion independently of the declared evidence.
 
 Matched controls make that separation falsifiable:
 
@@ -82,6 +82,8 @@ AnalyserNode: mono downmix · 4096 most recent samples
 ```
 
 The analysis clock is nominally 50 Hz and is separate from the display's `requestAnimationFrame()` clock. Browser scheduling, load, visibility and power policy can introduce jitter. Analysis stops while the instrument is paused or the document is hidden; elapsed steps are capped at 100 ms when it resumes. The HTML Standard defines [`setInterval()` timers](https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timers) as queued tasks and allows [rendering opportunities](https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering) to vary with refresh rate, performance and visibility, so neither analysis nor drawing should be described as a laboratory-stable clock.
+
+If a foreground draw finds the last analysis more than 30 ms old, it takes one current reading. A timer callback less than 10 ms after a reading skips that turn. The engine never synthesizes observations for missed timer ticks. The **Signal provenance** section reports recent counts of analyses and animated frame submissions divided by the observed wall time, using intervals of at least one second. These rates can differ from the physical refresh rate and from the audio sample rate. Pausing, seeking or restoring the graphics context resets the rate counters.
 
 For file playback, the media playhead coordinates transport and full-track export. Analysis windows come from the browser's current Web Audio signal, and stateful history resets across seeks, source changes, stop and replay-from-end. The renderers consume no autonomous presentation clock.
 
@@ -362,7 +364,23 @@ Jonathan Foote introduced time-by-time audio similarity images in [“Visualizin
 
 AV/01 stops at the matrix. It does not apply Foote's later checkerboard novelty kernel, boundary selection, clustering or semantic labeling; see [“Automatic Audio Segmentation Using a Measure of Audio Novelty”](https://doi.org/10.1109/ICME.2000.869637). A bright off-diagonal cell means similar recent spectral shape. It does not mean “chorus,” “verse,” “motif” or even the same sound source.
 
+## Performance mapping
+
+**Track profile.** The [file profiler](../src/lib/audio/sound-map.ts) samples up to 1,536 short windows, distributed with deterministic timing offsets across the decoded audio. Each window spans up to 40 ms or 4,096 samples, preceded by up to 6 ms of filter settling. A six-million-sample work budget bounds analysis on long or multichannel files. A pair of second-order Butterworth filters splits power near 250 Hz, then the upper branch splits again near 3 kHz. Each channel contributes squared amplitudes before aggregation, so opposite-phase stereo channels still contribute to this estimate. Three percentages describe the sampled power, with smooth band boundaries. Short events between windows may be missed.
+
+**Scene timing.** The profiler scores possible boundaries using adjacent changes in band balance and RMS. Dynamic programming trades these changes against a preferred hold near nine seconds. For longer material the interval grows to keep the score within 60 cues. The scene choices favor Auditory Field for bass, Tonal Orbit for sustained or bright textures, Temporal Scope for dynamics, Rhythm Lattice for frequent attacks and Recurrence Atlas for a return to an earlier band balance. Neighbouring identical choices merge. These are editable artistic suggestions. A similar three-band profile can come from different instruments or passages.
+
+**What moves.** During playback the [Prism shell](../src/lib/visualizer/resonance.ts) interprets the current smoothed ERB bands. Bass expands the shell, midrange deforms the lobes and treble drives fine structure. The [color treatment](../src/lib/visualizer/prism.ts) responds to spectral centroid, upper-band magnitude, onset strength, position, exposure and playback time. A warmer palette is a design convention. It predicts neither human color perception nor physical standing waves. The blue stage meters show the strongest smoothed ERB magnitude for band centers below 250 Hz, from 250 Hz to below 3 kHz, and at or above 3 kHz. Their display scales logarithmically from −84 to −24 dB relative to amplitude 1. They describe the current frame separately from the track-wide profile. Switching to Analysis bypasses the artistic color and geometry.
+
+## Timing in the sequence editor
+
+Frame export samples the decoded stereo signal at 48 kHz. The analysis input is the mean of the two channels. Each video frame uses the latest completed 960-sample hop at or before its presentation time. The full render advances through every 20 ms step from the start. The [paired experiments](EXPERIMENTS.md) share its 4,096-point Blackman FFT and feature bus.
+
+The paused editor can rebuild a short history on demand. It starts on a whole second up to nine seconds before the selected position. Older observations can still influence adaptive smoothing in a full render. Scrub values therefore approximate full-track observations. Previewing a single cue shows its selected geometry without blending. During Performance playback the two geometries dissolve according to the score. Analysis cuts directly between plots and retains its original reference marks.
+
 ## Visual encoding contract
+
+The fixed mappings below describe **Analysis**. Choose it under Visual settings. **Performance** is an artistic rendering of the same feature families. It adds motion tied to the playhead, seeded particle positions, depth folds and bright highlights. A moving ribbon, the shape of a particle cluster or a scene cut is not measurement evidence. A silent interval can still have visible geometry. The information panel reports the underlying features in both presentations. [Compare](EXPERIMENTS.md) measures pairs of controlled files offline, independently of the live playback clock.
 
 The feature equations above are only half of the claim. This table states how those values become pixels in both the WebGL and Canvas 2D renderers.
 
@@ -374,7 +392,7 @@ The feature equations above are only half of the claim. This table states how th
 | Rhythm Lattice | Grid density follows the 50–200 BPM-equivalent candidate; ring radius follows candidate phase | Electric-blue lattice visibility follows the heuristic periodicity index; the blue core follows spectral change and the blue arc follows available history | A thin white outer ring is the history reference track |
 | Recurrence Atlas | Both axes are recent time on the same 64-snapshot order | Electric-blue lightness/opacity follows non-negative cosine similarity; a blue frontier marks populated history | The white identity diagonal is fixed reference structure inside the populated matrix |
 
-Black `#000000` means zero or absence, electric blue `#008CFF` means signal-derived evidence, and white `#FFFFFF` means reference geometry or annotation. Tints are opacity blends of those three source pigments only. Frequency position, pitch class, BPM and matrix coordinates do **not** drive hue. This avoids creating a visual variable the audio transform never computed.
+In Analysis, black `#000000` means zero or absence, electric blue `#008CFF` means signal-derived evidence, and white `#FFFFFF` means reference geometry or annotation. Tints are opacity blends of those three source pigments only. Frequency position, pitch class, BPM and matrix coordinates do **not** drive hue. This avoids creating a visual variable the audio transform never computed.
 
 The fixed white baseline, inner ring, zero line, history ring and populated identity diagonal are composited after presentation intensity and highlight compression at a 0.38 source intensity. Over the black stage this keeps their effective contrast above 3:1 even when signal presentation controls are at their minimum. They are reference structure, not signal magnitude, and therefore do not respond to sensitivity, intensity, glow or detail.
 
@@ -416,7 +434,7 @@ The Web Audio specification requires `AnalyserNode` time-domain data to be downm
 
 AV/01 requests `echoCancellation: false`, `noiseSuppression: false`, `autoGainControl: false`, two channels, 48 kHz and 24-bit samples where supported. These are constraints, not guarantees. The [Media Capture and Streams specification](https://www.w3.org/TR/mediacapture-streams/) allows browser/device negotiation and processing. AV/01 reports the active track's browser-reported negotiated settings when they are exposed, but those target values can differ from measured performance and the signal may still be downmixed, resampled, filtered, gain-controlled or otherwise altered before it reaches Web Audio.
 
-For local files, AV/01 uses two browser paths and labels them separately. A decoded `AudioBuffer` is used for the overview waveform, duration and memory checks; its displayed sample rate and channel count describe that overview decode only. Measured playback reaches the analysis graph through `HTMLMediaElement` → `MediaElementAudioSourceNode` → `AnalyserNode`, and the science method line reports the analyser's `AudioContext` sample rate. `decodeAudioData()` resamples to its context rate, and media playback can also be resampled by the browser, so neither value is presented as the file's original encoded sample rate. The analyser exposes mono time- and frequency-domain arrays even when the decoded overview has multiple channels.
+For local files, AV/01 uses two browser paths and labels them separately. A decoded `AudioBuffer` supplies the overview waveform, sampled profile, duration and memory checks. Its displayed sample rate and channel count describe that overview decode only. Measured playback reaches the analysis graph through `HTMLMediaElement` → `MediaElementAudioSourceNode` → `AnalyserNode`, and the science method line reports the analyser's `AudioContext` sample rate. `decodeAudioData()` resamples to its context rate, and media playback can also be resampled by the browser, so neither value is presented as the file's original encoded sample rate. The analyser exposes mono time- and frequency-domain arrays even when the decoded overview has multiple channels.
 
 The microphone input must not be described as raw, studio-accurate or calibrated.
 
@@ -438,10 +456,10 @@ The following statuses summarize the recorded [release-candidate evidence](VALID
 
 | Gate ID | Gate | What a pass would establish | Status |
 | --- | --- | --- | --- |
-| `AV01-VAL-001` | Deterministic unit fixtures | ERB transforms, pitch-class folding, entropy, periodicity and similarity match controlled numerical expectations | Pass · 51/51 tests across five files, including built-in-reference synthesis, optical-system and scalar tone-mapping enforcement |
+| `AV01-VAL-001` | Deterministic unit fixtures | ERB transforms, pitch-class folding, entropy, periodicity and similarity match controlled numerical expectations | Pass · the original 51 deterministic tests remain in the 133-test studio suite, including reference synthesis, optical-system and scalar tone-mapping checks |
 | `AV01-VAL-002` | Signal-family fixtures | Browser sines, silent intervals, octave pairs, transient trains and repeated spectral shapes—plus unit-level impulse and silence controls—drive the intended descriptors without NaN/Infinity | Pass · nine deterministic browser fixtures, five built-in reference signals and unit controls |
 | `AV01-VAL-003` | Scene-contract routing | Each scene consumes its declared primary representation and exposes the stated limitation | Pass · WebGL isolation tests plus optimized-browser Canvas fallback signal gates |
-| `AV01-VAL-004` | Browser integration | The tested path reports coherent sample rate, FFT size, source provenance and renderer state | Partial · 5/5 Chromium end-to-end gates plus recorded Canvas 2D and WebGL 2 local-file paths pass; live capture not exercised |
+| `AV01-VAL-004` | Browser integration | The tested path reports coherent sample rate, FFT size, source provenance and renderer state | Partial · Chromium exercises both renderers and simulated microphone and shared audio paths. Physical capture devices still require validation |
 | `AV01-VAL-005` | Reset/seek/source lifecycle | Stateful rhythm and similarity history reset instead of leaking across discontinuities or sources | Pass · source, stop, replay and export restoration |
 | `AV01-VAL-006` | Export provenance | Preview and recording use the same measured feature frames and scene contract | Pass · full 1280 × 720 WebGL WebM render |
 | `AV01-VAL-007` | Long-session timing | Nominal feature cadence, hidden-tab behavior and bounded resume steps remain coherent under load | Not completed for this candidate |

@@ -1,0 +1,223 @@
+/* The timeline lives between the transport and the scene palette so playback,
+   timing edits and scene assignment stay available at the same time. */
+.studio-shell.is-editing { grid-template-rows: auto minmax(0, 1fr) auto auto auto; }
+.studio-actions .sequence-link { padding: 0 10px; border: 1px solid transparent; border-radius: 6px; }
+.studio-actions .sequence-link.is-enabled, .studio-actions .sequence-link[aria-expanded=true] { color: var(--electric-blue); }
+.studio-actions .sequence-link[aria-expanded=true] { border-color: currentColor; }
+.studio-actions { gap: clamp(8px, 1.5vw, 32px); }
+.studio-stage .editing-label { color: var(--paper); letter-spacing: .1em; }
+.is-editing .stage-overlay { top: clamp(13px, 2.4vh, 30px); }
+.is-editing .stage-heading p { margin-top: .5em; }
+.sequence-editor { border-bottom: 1px solid var(--line-strong); min-width: 0; }
+.sequence-tools, .sequence-tools button, .sequence-title, .history-buttons, .fade-time {
+  display: flex;
+  align-items: center;
+}
+.sequence-tools {
+  min-height: clamp(52px, 6.95vh, 76px);
+  padding: 0 max(16px, 1.85vw);
+  gap: clamp(10px, 1.6vw, 30px);
+  border-bottom: 1px solid var(--line-strong);
+  font: 550 clamp(13px, 1.05vw, 18px)/1.3 var(--ui);
+  white-space: nowrap;
+}
+.sequence-tools button { gap: 8px; justify-content: center; min-height: 40px; min-width: 28px; }
+.sequence-tools button:enabled:hover { color: var(--electric-blue); }
+.sequence-title, .history-buttons, .fade-time { gap: clamp(8px, 1.1vw, 20px); }
+.sequence-title h2 { font: 550 clamp(14px, 1.17vw, 20px)/1.15 var(--font-display); letter-spacing: -.03em; }
+.sequence-title .switch-control.is-on::before { background: currentColor; }
+.sequence-title .switch-control.is-on span { background: var(--paper); }
+.tool-break { margin-left: auto; }
+.fade-time select {
+  font-family: var(--font-body);
+  font-size: .92em;
+  color: var(--paper);
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  padding: .48em .6em;
+  background: var(--ink);
+}
+.fade-time select:disabled { color: var(--muted); }
+.cue-strip {
+  display: flex;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  padding: 12px 0;
+  margin: clamp(0px, .65vh, 8px) max(16px, 1.38vw) clamp(2px, 1.6vh, 20px);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+.cue-segment {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  flex-basis: 0;
+  min-width: clamp(138px, 12vw, 220px);
+  height: clamp(56px, 8.6vh, 92px);
+  border: 1px solid var(--line-strong);
+}
+.cue-segment + .cue-segment { margin-left: -1px; }
+.cue-segment:first-child { border-radius: 8px 0 0 8px; }
+.cue-segment:last-child { border-top-right-radius: 8px; border-bottom-right-radius: 8px; }
+.cue-segment[data-current=true] {
+  z-index: 1;
+  background: linear-gradient(135deg, rgba(0,140,255,.23), var(--signal-wash));
+  border-color: var(--electric-blue);
+  box-shadow: inset 0 0 0 1.5px var(--electric-blue);
+  border-radius: 6px;
+}
+.cue-button {
+  display: grid;
+  align-content: center;
+  align-items: start;
+  text-align: left;
+  flex: 1;
+  padding: 0 8px;
+  min-width: 0;
+  gap: .23em;
+  border-radius: inherit;
+}
+.cue-button:focus-visible, .cue-handle:focus-visible { outline-offset: -4px; }
+.cue-button:enabled:hover { background: var(--signal-wash); }
+.cue-button :is(time, strong) {
+  position: relative;
+  z-index: 1;
+  text-shadow: 0 0 3px var(--ink), 0 0 4px var(--ink);
+}
+.cue-button time { font-size: clamp(11px, .96vw, 16px); }
+.cue-button strong {
+  font: bold clamp(13px, 1.14vw, 21px)/1.12 var(--ui);
+  letter-spacing: -.025em;
+  overflow-wrap: anywhere;
+}
+.cue-segment:first-child .cue-button { padding-left: clamp(14px, 1.55vw, 29px); }
+.cue-handle {
+  width: clamp(24px, 2vw, 40px);
+  align-self: stretch;
+  touch-action: none;
+  cursor: ew-resize;
+  display: grid;
+  place-items: center;
+}
+.cue-handle::before {
+  content: "";
+  background: radial-gradient(circle, currentColor 1px, transparent 1.5px) 0 0 / 6px 8px;
+  width: 12px;
+  height: 24px;
+}
+.cue-handle:is(:hover, :focus-visible, :active) { color: var(--electric-blue); background: var(--signal-wash); }
+.cue-strip[data-enabled=false] .cue-handle { opacity: .4; pointer-events: none; }
+.cue-playhead {
+  position: absolute;
+  top: -6px;
+  bottom: 0;
+  width: 2px;
+  pointer-events: none;
+  background: var(--paper);
+  border-right: 1px solid var(--line-strong);
+}
+.cue-playhead::before {
+  content: "";
+  position: absolute;
+  top: -4px;
+  left: -5px;
+  border-inline: 6px solid transparent;
+  border-top: 10px solid var(--paper);
+}
+
+@media (max-width: 1050px) {
+  .sequence-tools { gap: 12px; }
+  .sequence-tools .divider { display: none; }
+  .sequence-tools .fade-time { margin-left: auto; }
+  .studio-brand span { display: none; }
+}
+@media (max-width: 910px) {
+  .sequence-tools button:not(.switch-control) span { display: none; }
+  .sequence-tools button { min-width: 32px; }
+  .history-buttons { gap: 2px; }
+  .sequence-tools { gap: 8px; }
+  .studio-actions { gap: 8px; }
+  .studio-actions button { gap: 6px; }
+}
+@media (max-height: 810px), (max-width: 780px) {
+  .cue-strip { margin: 0 12px 1px; padding: 10px 0 7px; }
+  .cue-segment { height: 58px; min-width: 140px; }
+  .cue-button { gap: 2px; }
+  .cue-button strong { font-size: 13px; }
+  .cue-button time { font-size: 11px; }
+  .sequence-tools { min-height: 48px; }
+  .is-editing .stage-heading p:not(.editing-label) { display: none; }
+}
+@media (max-width: 740px) {
+  .studio-actions { gap: 0; }
+  .studio-actions .sequence-link { padding: 0; min-height: 34px; }
+  .studio-brand { gap: 5px; }
+  .studio-brand strong { font-size: 18px; }
+  .studio-brand svg { width: 28px; }
+  .studio-actions .source-primary { margin-left: 2px; }
+  .studio-actions button { width: 34px; }
+  .cue-handle { width: 32px; }
+  .is-editing .scene-button { height: 75px; }
+  .is-editing .scene-button canvas { height: 44px; }
+  .is-editing .scene-rail { padding-block: 7px; }
+  .is-editing .stage-heading h1 { font-size: clamp(14px, 4vw, 24px); }
+  .is-editing .editing-label { font-size: 9px; }
+  .is-editing .stage-canvas-wrap { top: 6%; height: 94%; }
+  .is-editing .studio-stage:fullscreen .stage-canvas-wrap { top: 0; height: 100%; }
+}
+@media (max-width: 630px) {
+  .sequence-tools {
+    display: grid;
+    grid-template-columns: auto 1fr auto auto auto;
+    gap: 0 6px;
+    padding-inline: 12px;
+    font-size: 12px;
+  }
+  .sequence-title { grid-column: 1 / 3; }
+  .sequence-tools button { min-height: 38px; }
+  .sequence-tools .history-buttons { grid-column: 3 / 5; grid-row: 1; }
+  .sequence-tools .close-editor { grid-column: 5; grid-row: 1; }
+  .sequence-tools .fade-time { grid-column: 1; grid-row: 2; margin-left: 0; }
+  .sequence-tools .fade-time select { padding: 5px 2px; }
+  .sequence-tools .insert-cue { gap: 3px; }
+  .sequence-title h2 { font-size: 15px; }
+  .cue-strip { margin-inline: 10px; }
+}
+@media (max-width: 380px) {
+  .studio-header { padding-inline: 8px; }
+  .studio-actions button { width: 30px; }
+  .studio-actions .source-primary { padding-inline: 7px; font-size: 12px; }
+  .studio-brand svg { width: 22px; }
+  .studio-brand strong { font-size: 15px; }
+  .studio-brand { gap: 4px; }
+  .track-button strong { font-size: 12px; }
+  .transport-bar { padding-inline: 10px; }
+  .transport-controls { gap: 7px; }
+  .sequence-tools { gap: 0 3px; padding-inline: 8px; }
+}
+@media (max-height: 550px) and (orientation: landscape) {
+  .is-editing .scene-button { height: 36px; }
+  .is-editing .scene-rail { padding-block: 3px; }
+  .is-editing .cue-segment { height: 42px; }
+  .is-editing .cue-button { display: flex; gap: 4px; align-items: center; padding: 0 4px; }
+  .is-editing .cue-button strong { font-size: 11px; }
+  .is-editing .sequence-tools { min-height: 40px; }
+  .is-editing .stage-overlay { top: 5px; }
+  .is-editing .cue-strip { padding: 7px 0 4px; }
+  .studio-shell.is-editing { min-height: 350px; }
+}
+@media (min-width: 741px) and (max-width: 810px) {
+  .studio-actions .divider { display: none; }
+  .studio-header { padding-inline: 16px; }
+}
+@media (max-width: 370px) and (max-height: 610px) {
+  .is-editing .editing-label { display: none; }
+  .is-editing .stage-overlay { top: 6px; }
+  .is-editing .stage-canvas-wrap { top: 13%; height: 87%; }
+}
+@media (max-width: 740px) and (orientation: landscape) and (max-height: 550px) {
+  .studio-shell.is-editing { min-height: 390px; }
+}
+@media (max-width: 630px) and (orientation: landscape) and (max-height: 550px) {
+  .studio-shell.is-editing { min-height: 440px; }
+}

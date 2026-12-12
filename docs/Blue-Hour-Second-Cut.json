@@ -1,0 +1,52 @@
+{
+  "format": "av01-score",
+  "version": 1,
+  "duration": 50,
+  "settings": {
+    "presentation": "performance",
+    "scene": "field",
+    "opticalSystem": "electric",
+    "aspect": "landscape",
+    "intensity": 0.85,
+    "bloom": 0.66,
+    "detail": 0.79,
+    "sensitivity": 1.12,
+    "transitionSeconds": 1,
+    "highlightCompression": true,
+    "seed": 17
+  },
+  "cues": [
+    {
+      "at": 0,
+      "scene": "field"
+    },
+    {
+      "at": 7.5,
+      "scene": "orbit"
+    },
+    {
+      "at": 15,
+      "scene": "trace"
+    },
+    {
+      "at": 20,
+      "scene": "lattice"
+    },
+    {
+      "at": 27.5,
+      "scene": "field"
+    },
+    {
+      "at": 32.5,
+      "scene": "contour"
+    },
+    {
+      "at": 40,
+      "scene": "orbit"
+    },
+    {
+      "at": 45,
+      "scene": "field"
+    }
+  ]
+}

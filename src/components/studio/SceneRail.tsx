@@ -1,3 +1,4 @@
+import { ScenePrint } from "./ScenePrint";
 import { useEffect, useRef, type KeyboardEvent } from "react";
 import { SCENES, type SceneId } from "@/lib/visualizer/types";
 
@@ -55,10 +56,6 @@ export function SceneRail({ value, onChange }: SceneRailProps) {
 
   return (
     <aside className="scene-rail" aria-label="Visual scenes">
-      <div className="rail-title">
-        <span>CHOOSE VIEW</span>
-        <span>1–5</span>
-      </div>
       <div
         className="scene-list"
         role="radiogroup"
@@ -82,8 +79,11 @@ export function SceneRail({ value, onChange }: SceneRailProps) {
               onClick={() => onChange(scene.id)}
               onKeyDown={(event) => handleSceneKeyDown(event, index)}
             >
-              <span className="scene-number">{String(index + 1).padStart(2, "0")}</span>
-              <span className="scene-name">{scene.shortName}</span>
+              <ScenePrint scene={scene.id} />
+              <span className="scene-caption">
+                <span className="scene-number">{String(index + 1).padStart(2, "0")}</span>
+                <span className="scene-name">{scene.name}</span>
+              </span>
             </button>
           );
         })}

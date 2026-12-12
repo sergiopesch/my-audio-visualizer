@@ -3,12 +3,28 @@
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
+  useMemo,
+  useReducer,
   useRef,
   useState,
   type ChangeEvent,
   type DragEvent,
 } from "react";
+import dynamic from "next/dynamic";
+import { DEMO_DURATION_SECONDS, demoPeaks } from "@/lib/audio/demo-track";
+import { LIBRARY, renderLibraryTrack } from "@/lib/audio/library";
+import type { LibraryId } from "@/lib/audio/library-data";
+import { renderDemoTrack } from "@/lib/audio/render-demo";
+import { BLUE_HOUR_CUES, sceneAt, sequenceForFile } from "@/lib/visualizer/sequence";
+import { activeCue, assignScene, historyFor, revise } from "@/lib/visualizer/arrange";
+import { decodeScore, type Score } from "@/lib/visualizer/score";
+import secondCut from "../../../docs/Blue-Hour-Second-Cut.json";
+import { canRenderOffline } from "@/lib/export/offline";
+import { useStudioShortcuts } from "@/hooks/useStudioShortcuts";
+import { useScrubPreview } from "@/hooks/useScrubPreview";
+import { useOfflineRender } from "@/hooks/useOfflineRender";
+import { SequenceEditor } from "./SequenceEditor";
+import { StudioDialog } from "./StudioDialog";
 import { useAudioEngine } from "@/hooks/useAudioEngine";
 import { useCanvasRecorder } from "@/hooks/useCanvasRecorder";
 import {
@@ -17,9 +33,8 @@ import {
   type ReferenceSignalId,
 } from "@/lib/audio/reference-signals";
 import {
-  BRAND_PIGMENTS,
+  findScene,
   DEFAULT_VISUAL_SETTINGS,
-  SCENES,
   type SceneId,
   type VisualSettings,
 } from "@/lib/visualizer/types";
@@ -33,8 +48,13 @@ import { StudioStage } from "./StudioStage";
 import { TransportBar } from "./TransportBar";
 import { VisualizerCanvas, type Telemetry } from "./VisualizerCanvas";
 
+const CompareDialog = dynamic(() => import("./CompareDialog").then((module) => module.CompareDialog));
+const DEMO_PEAKS = Array.from(demoPeaks());
+type Panel = "settings" | "info" | "tracks" | "link" | "capture" | "compare" | null;
+
 const INITIAL_TELEMETRY: Telemetry = {
   renderer: "canvas2d",
+  bandLevels: [0, 0, 0],
   energy: 0,
   peak: 0,
   crestFactor: 0,
@@ -60,72 +80,24 @@ const INITIAL_TELEMETRY: Telemetry = {
   fftSize: 0,
   silent: true,
   fps: 0,
+  measuredAnalysisHz: 0,
 };
 
 const ACCEPTED_AUDIO = "audio/*,.aac,.aif,.aiff,.flac,.m4a,.mp3,.oga,.ogg,.opus,.wav,.wave,.webm";
 
-interface KeyboardActions {
-  togglePlayback: () => Promise<boolean> | void;
-  fullscreen: () => void;
-  snapshot: () => void;
-  export: () => void;
-  setScene: (scene: SceneId) => void;
-}
-
-const INITIAL_KEYBOARD_ACTIONS: KeyboardActions = {
-  togglePlayback: () => undefined,
-  fullscreen: () => undefined,
-  snapshot: () => undefined,
-  export: () => undefined,
-  setScene: () => undefined,
-};
-
 function saveCanvasSnapshot(canvas: HTMLCanvasElement, fileName: string): void {
-  canvas.toBlob(
-    (blob) => {
-      if (!blob) return;
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      const stem = fileName.replace(/\.[^/.]+$/, "") || "audio-visualizer";
-      anchor.href = url;
-      anchor.download = `${stem}-frame.png`;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
-    },
-    "image/png",
-  );
-}
-
-function isInteractiveTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof Element)) return false;
-
-  return Boolean(
-    target.closest(
-      [
-        "a[href]",
-        "button",
-        "input",
-        "select",
-        "summary",
-        "textarea",
-        '[contenteditable]:not([contenteditable="false"])',
-        '[role="button"]',
-        '[role="checkbox"]',
-        '[role="link"]',
-        '[role="menuitem"]',
-        '[role="option"]',
-        '[role="radio"]',
-        '[role="slider"]',
-        '[role="spinbutton"]',
-        '[role="switch"]',
-        '[role="tab"]',
-        '[role="textbox"]',
-        '[tabindex]:not([tabindex="-1"])',
-      ].join(","),
-    ),
-  );
+  canvas.toBlob((blob) => {
+    if (!blob) return;
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    const stem = fileName.replace(/\.[^/.]+$/, "") || "audio-visualizer";
+    anchor.href = url;
+    anchor.download = `${stem}-frame.png`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+  }, "image/png");
 }
 
 export function AudioVisualizerStudio() {
@@ -140,6 +112,7 @@ export function AudioVisualizerStudio() {
     currentTime,
     isPlaying,
     waveformPeaks,
+    soundMap,
     error: audioError,
     isLive,
     captureSettings,
@@ -150,23 +123,48 @@ export function AudioVisualizerStudio() {
     play,
     pause,
     togglePlayback,
+    volume,
     stop,
+    setVolume,
+    dismissError,
+    primeAudio,
     seek,
     reset: resetAudio,
     getPlaybackTime,
     getCaptureStream,
+    getSourceFile,
   } = useAudioEngine();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
-  const keyboardActionsRef = useRef<KeyboardActions>(INITIAL_KEYBOARD_ACTIONS);
   const outputModeSignalRef = useRef<"preview" | "export">("preview");
   const renderNowRef = useRef<(() => void) | null>(null);
   const resetAnalysisRef = useRef<(() => void) | null>(null);
 
   const [settings, setSettings] = useState<VisualSettings>(DEFAULT_VISUAL_SETTINGS);
   const [telemetry, setTelemetry] = useState<Telemetry>(INITIAL_TELEMETRY);
+  const [panel, setPanel] = useState<Panel>(null);
+  const [loop, setLoop] = useState(false);
+  const [demoTrack, setDemoTrack] = useState(false);
+  const [trackOrigin, setTrackOrigin] = useState<LibraryId | "link" | null>(null);
+  const [startingLink, setStartingLink] = useState("");
+  const [preparingTrack, setPreparingTrack] = useState(false);
+  const [autoSequence, setAutoSequence] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [history, dispatch] = useReducer(revise, {
+    cues: [], fade: DEFAULT_VISUAL_SETTINGS.transitionSeconds,
+  }, historyFor);
+  const clearSequence = useCallback(() => {
+    setAutoSequence(false);
+    setEditing(false);
+    dispatch({ type: "load", value: { cues: [], fade: DEFAULT_VISUAL_SETTINGS.transitionSeconds } });
+  }, []);
+  const { reset: resetFilm, start: startFilm, ...film } = useOfflineRender();
+  const [preferFilm, setPreferFilm] = useState(true);
+  const [frameEncoder, setFrameEncoder] = useState(false);
+  useEffect(() => setFrameEncoder(canRenderOffline()), []);
+  const [demoPosition, setDemoPosition] = useState(0);
   const [sourceRevision, setSourceRevision] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -176,15 +174,13 @@ export function AudioVisualizerStudio() {
   const [activeReferenceId, setActiveReferenceId] = useState<ReferenceSignalId | null>(null);
   const [uiError, setUiError] = useState<string | null>(null);
 
-  const seekWithAnalysisReset = useCallback((timeSeconds: number) => {
-    resetAnalysisRef.current?.();
-    seek(timeSeconds);
-  }, [seek]);
-
-  const stopWithAnalysisReset = useCallback(() => {
-    resetAnalysisRef.current?.();
-    stop();
-  }, [stop]);
+  const seekWithAnalysisReset = useCallback(
+    (timeSeconds: number) => {
+      resetAnalysisRef.current?.();
+      seek(timeSeconds);
+    },
+    [seek],
+  );
 
   const {
     status: recorderStatus,
@@ -203,6 +199,7 @@ export function AudioVisualizerStudio() {
     canvasRef,
     audioRef,
     sourceMode,
+    isPlaying,
     duration,
     getPlaybackTime,
     getCaptureStream,
@@ -215,16 +212,77 @@ export function AudioVisualizerStudio() {
     setSettings((current) => ({ ...current, ...patch }));
   }, []);
 
-  const finishSourceChange = useCallback((referenceId: ReferenceSignalId | null = null) => {
-    setTelemetry(INITIAL_TELEMETRY);
-    setSourceRevision((revision) => revision + 1);
-    setActiveReferenceId(referenceId);
-    setUiError(null);
-  }, []);
+  const busy = audioStatus === "loading" || loadingReference !== null || preparingTrack;
+  const finishSourceChange = useCallback(
+    (referenceId: ReferenceSignalId | null = null, demo = false) => {
+      resetRecording();
+      setDemoTrack(demo);
+      setTrackOrigin(null);
+      resetFilm();
+      if (!demo) clearSequence();
+      setDemoPosition(0);
+      setPanel(null);
+      setTelemetry(INITIAL_TELEMETRY);
+      setSourceRevision((revision) => revision + 1);
+      setActiveReferenceId(referenceId);
+      setUiError(null);
+    },
+    [clearSequence, resetFilm, resetRecording],
+  );
 
-  useLayoutEffect(() => {
-    window.scrollTo({ top: 0, left: 0, behavior: "auto" });
-  }, [hasSource, sourceRevision]);
+  const loadDemo = useCallback(
+    async (action: "play" | "export") => {
+      setUiError(null);
+      setPreparingTrack(true);
+      try {
+        const [ready, track] = await Promise.all([primeAudio(), renderDemoTrack()]);
+        if (!ready || !(await loadFile(track))) return;
+        finishSourceChange(null, true);
+        if (action === "play") {
+          if (demoPosition) seek(demoPosition);
+          await play();
+        } else {
+          setExportOpen(true);
+        }
+      } catch {
+        setUiError("Blue Hour could not be generated. Try opening an audio file.");
+      } finally {
+        setPreparingTrack(false);
+      }
+    },
+    [demoPosition, finishSourceChange, loadFile, play, primeAudio, seek],
+  );
+
+  // Prepare the replacement before releasing the current source. A track's
+  // identity comes from its entry point, never from a file name or URL.
+  const playFromLibrary = async (source: LibraryId | "blueHour" | File) => {
+    const linked = typeof source !== "string";
+    const track = LIBRARY.find(({ id }) => id === source);
+    setPreparingTrack(true);
+    setPanel(null);
+    setUiError(null);
+    try {
+      const [ready, file] = await Promise.all([
+        linked ? true : primeAudio(),
+        linked ? source : source === "blueHour" ? renderDemoTrack() : renderLibraryTrack(source),
+      ]);
+      if (!ready || !(await loadFile(file))) return;
+      finishSourceChange(null, source === "blueHour");
+      if (source === "blueHour") clearSequence();
+      setTrackOrigin(linked ? "link" : track?.id ?? null);
+      setAutoSequence(linked);
+      updateSettings({
+        scene: track?.scene ?? "field",
+        presentation: "performance",
+        prism: source !== "blueHour",
+      });
+      await play();
+    } catch {
+      setUiError("This track could not be prepared. Choose another track or open an audio file.");
+    } finally {
+      setPreparingTrack(false);
+    }
+  };
 
   const importFile = useCallback(
     async (file: File, referenceId: ReferenceSignalId | null = null) => {
@@ -243,7 +301,7 @@ export function AudioVisualizerStudio() {
       try {
         await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
         const loaded = await importFile(createReferenceSignalFile(id), id);
-        if (loaded) updateSettings({ scene: reference.scene });
+        if (loaded) updateSettings({ scene: reference.scene, presentation: "analysis" });
       } catch {
         setUiError("The reference signal could not be generated in this browser.");
       } finally {
@@ -253,26 +311,42 @@ export function AudioVisualizerStudio() {
     [importFile, updateSettings],
   );
 
-  const startSystemCapture = useCallback(async () => {
+  const startSystemCapture = useCallback(async (withPrism = false) => {
     const started = await beginSystemCapture();
-    if (started) finishSourceChange();
-  }, [beginSystemCapture, finishSourceChange]);
+    if (started) {
+      finishSourceChange();
+      if (withPrism) updateSettings({ scene: "field", presentation: "performance", prism: true });
+    }
+  }, [beginSystemCapture, finishSourceChange, updateSettings]);
 
   const startMicrophone = useCallback(async () => {
     const started = await beginMicrophone();
     if (started) finishSourceChange();
   }, [beginMicrophone, finishSourceChange]);
 
+  const acceptLocalFile = useCallback((file: File | undefined) => {
+    if (!file || busy || exportOpen || (panel && panel !== "tracks" && panel !== "link")) return;
+    setPanel(null);
+    void importFile(file);
+  }, [busy, exportOpen, importFile, panel]);
+
   const handleFileInput = useCallback(
     (event: ChangeEvent<HTMLInputElement>) => {
       const file = event.target.files?.[0];
       event.target.value = "";
-      if (file) void importFile(file);
+      acceptLocalFile(file);
     },
-    [importFile],
+    [acceptLocalFile],
   );
 
   const exitStudio = useCallback(() => {
+    setPanel(null);
+    setDemoPosition(0);
+    setDemoTrack(false);
+    setTrackOrigin(null);
+    clearSequence();
+    resetFilm();
+    updateSettings({ presentation: "performance", prism: false });
     cancelRecording();
     resetAnalysisRef.current?.();
     outputModeSignalRef.current = "preview";
@@ -284,30 +358,33 @@ export function AudioVisualizerStudio() {
     setSourceRevision((revision) => revision + 1);
     setTelemetry(INITIAL_TELEMETRY);
     setUiError(null);
-  }, [cancelRecording, resetAudio]);
+  }, [cancelRecording, clearSequence, resetAudio, resetFilm, updateSettings]);
 
   const beginRecording = useCallback(() => {
     outputModeSignalRef.current = "export";
     setOutputPrimed(true);
-    requestAnimationFrame(() => {
-      renderNowRef.current?.();
-      requestAnimationFrame(() => {
-        void startRecording({ fps: 30, fromStart: true });
-      });
-    });
+    renderNowRef.current?.();
+    void startRecording({ fps: 30, fromStart: true });
   }, [startRecording]);
 
   useEffect(() => {
-    if (recorderStatus === "preparing" || recorderStatus === "recording") {
-      outputModeSignalRef.current = "export";
-    } else if (recorderStatus === "ready" || recorderStatus === "error") {
-      outputModeSignalRef.current = "preview";
+    if (sourceMode === "none" && recorderStatus === "idle" && film.status === "idle") {
+      setExportOpen(false);
     }
-  }, [recorderStatus]);
+    if (sourceMode === "none" || recorderStatus === "ready" || recorderStatus === "error") {
+      outputModeSignalRef.current = "preview";
+      setOutputPrimed(false);
+      renderNowRef.current?.();
+    }
+  }, [recorderStatus, sourceMode, film.status]);
 
   const requestFullscreen = useCallback(() => {
     const stage = stageRef.current;
     if (!stage) return;
+    if (!stage.requestFullscreen) {
+      setUiError("Fullscreen is unavailable in this browser.");
+      return;
+    }
     if (document.fullscreenElement) {
       void document.exitFullscreen();
       return;
@@ -320,32 +397,120 @@ export function AudioVisualizerStudio() {
   const takeSnapshot = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    requestAnimationFrame(() => saveCanvasSnapshot(canvas, fileName ?? "live-signal"));
+    outputModeSignalRef.current = "export";
+    renderNowRef.current?.();
+    saveCanvasSnapshot(canvas, fileName ?? "AV01");
+    outputModeSignalRef.current = "preview";
+    renderNowRef.current?.();
+    setPanel(null);
   }, [fileName]);
 
   const openExport = useCallback(() => {
     setUiError(null);
-    setExportOpen(true);
-  }, []);
+    if (busy) return;
+    setPanel(null);
+    if (hasSource) setExportOpen(true);
+    else void loadDemo("export");
+  }, [busy, hasSource, loadDemo]);
 
-  const selectScene = useCallback((scene: SceneId) => {
-    updateSettings({ scene });
-  }, [updateSettings]);
+  const demo = !hasSource || demoTrack;
+  const trackTime = hasSource ? currentTime : demoPosition;
+  const trackDuration = hasSource ? duration : DEMO_DURATION_SECONDS;
+  const seekTrack = hasSource ? seekWithAnalysisReset : setDemoPosition;
+  const cues = useMemo(() => {
+    if (history.present.cues.length) return history.present.cues;
+    return demo ? BLUE_HOUR_CUES : soundMap?.cues ?? sequenceForFile(waveformPeaks, duration);
+  }, [demo, duration, history.present.cues, soundMap, waveformPeaks]);
+  const sequence = autoSequence && !isLive ? cues : undefined;
+  const scene = sequence ? sceneAt(sequence, trackTime, settings.scene) : settings.scene;
+  const visibleSettings = useMemo(
+    () => ({ ...settings, scene, transitionSeconds: history.present.fade }),
+    [settings, scene, history.present.fade],
+  );
+
+  const scrubPreview = useScrubPreview({
+    enabled: editing && !isLive && !exportOpen && trackDuration <= 600 &&
+      settings.presentation === "performance",
+    time: isPlaying || busy ? null : trackTime,
+    revision: sourceRevision,
+    getSourceFile,
+  });
+
+  const applyScore = (score: Score) => {
+    dispatch({ type: "load", value: { cues: score.cues, fade: score.settings.transitionSeconds } });
+    setAutoSequence(score.cues.length > 0);
+    setSettings(score.settings);
+    setUiError(null);
+  };
+
+  const openSecondCut = () => {
+    // Reuse the downloadable score so the studio and command-line film stay in sync.
+    const score = decodeScore(JSON.stringify(secondCut), DEMO_DURATION_SECONDS);
+    exitStudio();
+    applyScore(score);
+    setEditing(true);
+  };
+
+  const toggleSequence = () => {
+    if (autoSequence) updateSettings({ scene });
+    setAutoSequence(!autoSequence);
+  };
+
+  const toggleEditor = useCallback(() => {
+    if (busy || isLive || !trackDuration) return;
+    if (!editing) setAutoSequence(true);
+    setEditing(!editing);
+  }, [busy, editing, isLive, trackDuration]);
+
+  const selectScene = useCallback(
+    (id: SceneId) => {
+      if (editing && sequence) {
+        const revised = assignScene(sequence, activeCue(sequence, trackTime), id);
+        if (revised !== sequence) {
+          dispatch({ type: "edit", value: { cues: revised, fade: history.present.fade } });
+        }
+        return;
+      }
+      setAutoSequence(false);
+      updateSettings({ scene: id });
+    },
+    [editing, history.present.fade, sequence, trackTime, updateSettings],
+  );
+
+  const filmAvailable = frameEncoder && sourceMode === "file" &&
+    settings.presentation === "performance" && duration > 0 && duration <= 600;
+  const offline = film.status !== "idle" ||
+    (preferFilm && filmAvailable && recorderStatus === "idle");
+  const beginFilm = () => {
+    if (isPlaying) pause();
+    void startFilm(getSourceFile(), visibleSettings, sequence ?? []);
+  };
 
   const togglePrimaryPlayback = useCallback(() => {
+    if (busy) return;
     if (!hasSource) {
-      setDemoPaused((paused) => !paused);
+      void loadDemo("play");
       return;
     }
     if (sourceMode === "file" && !isPlaying) {
       const audioElement = audioRef.current;
       const playbackPosition = audioElement?.currentTime ?? currentTime;
-      const replayingFromEnd = Boolean(audioElement?.ended)
-        || (duration > 0 && playbackPosition >= duration - 0.05);
+      const replayingFromEnd =
+        Boolean(audioElement?.ended) || (duration > 0 && playbackPosition >= duration - 0.05);
       if (replayingFromEnd) resetAnalysisRef.current?.();
     }
     return togglePlayback();
-  }, [audioRef, currentTime, duration, hasSource, isPlaying, sourceMode, togglePlayback]);
+  }, [
+    audioRef,
+    busy,
+    currentTime,
+    duration,
+    hasSource,
+    isPlaying,
+    loadDemo,
+    sourceMode,
+    togglePlayback,
+  ]);
 
   useEffect(() => {
     const mediaQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -357,59 +522,22 @@ export function AudioVisualizerStudio() {
     return () => mediaQuery.removeEventListener("change", pauseForReducedMotion);
   }, []);
 
-  useEffect(() => {
-    keyboardActionsRef.current = {
-      togglePlayback: togglePrimaryPlayback,
-      fullscreen: requestFullscreen,
-      snapshot: takeSnapshot,
-      export: openExport,
-      setScene: selectScene,
-    };
-  }, [openExport, requestFullscreen, selectScene, takeSnapshot, togglePrimaryPlayback]);
-
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (
-        event.defaultPrevented ||
-        event.altKey ||
-        event.ctrlKey ||
-        event.metaKey ||
-        event.shiftKey ||
-        event.repeat ||
-        event.isComposing ||
-        isInteractiveTarget(event.target) ||
-        exportOpen
-      ) {
-        return;
-      }
-      const actions = keyboardActionsRef.current;
-      if (event.code === "Space") {
-        event.preventDefault();
-        void actions.togglePlayback();
-        return;
-      }
-      if (event.key.toLowerCase() === "f") {
-        event.preventDefault();
-        actions.fullscreen();
-        return;
-      }
-      if (event.key.toLowerCase() === "s") {
-        event.preventDefault();
-        actions.snapshot();
-        return;
-      }
-      if (event.key.toLowerCase() === "e") {
-        event.preventDefault();
-        actions.export();
-        return;
-      }
-      const sceneIndex = Number(event.key) - 1;
-      const scene = SCENES[sceneIndex];
-      if (scene) actions.setScene(scene.id);
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [exportOpen]);
+  useStudioShortcuts({
+    enabled: !busy && !exportOpen && !panel,
+    editing,
+    canUndoEdit: editing && autoSequence,
+    onHistory: type => dispatch({ type }),
+    onToggleEditor: toggleEditor,
+    onPlayback: togglePrimaryPlayback,
+    onFullscreen: requestFullscreen,
+    onSnapshot: takeSnapshot,
+    onExport: openExport,
+    onScene: selectScene,
+    onPaste: text => {
+      setStartingLink(text);
+      setPanel("link");
+    },
+  });
 
   const handleDragEnter = useCallback((event: DragEvent<HTMLElement>) => {
     event.preventDefault();
@@ -428,20 +556,50 @@ export function AudioVisualizerStudio() {
       event.preventDefault();
       dragDepthRef.current = 0;
       setDragging(false);
-      const file = event.dataTransfer.files?.[0];
-      if (file) void importFile(file);
+      acceptLocalFile(event.dataTransfer.files?.[0]);
     },
-    [importFile],
+    [acceptLocalFile],
   );
+
+  const sequenceControl = !isLive && (
+    <div className="sequence-control">
+      <div>
+        <strong>Sequence scenes</strong>
+        <p>
+          {editing
+            ? "Choose a scene below the timeline to change the current cue."
+            : "Use Sequence in the header to edit scene timing and fades."}
+        </p>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-label="Sequence scenes"
+        aria-checked={autoSequence}
+        className={`switch-control${autoSequence ? " is-on" : ""}`}
+        onClick={toggleSequence}
+      >
+        <span />
+      </button>
+    </div>
+  );
+
+  const libraryTrack = LIBRARY.find(({ id }) => id === trackOrigin);
+  const linked = trackOrigin === "link";
 
   const visualizer = (
     <VisualizerCanvas
       canvasRef={canvasRef}
       analyserRef={analyserRef}
-      settings={settings}
+      settings={visibleSettings}
+      sequence={hasSource && (!editing || isPlaying) ? sequence : undefined}
       mode={hasSource ? "live" : "demo"}
-      sourceProvenance={activeReferenceId ? "built-in-reference" : "user-source"}
-      active={hasSource ? isPlaying : !demoPaused}
+      sourceProvenance={
+        activeReferenceId ? "built-in-reference" : demoTrack ? "demo-track"
+          : libraryTrack ? "library-track" : linked ? "linked-track" : "user-source"
+      }
+      active={hasSource ? isPlaying : !busy && !scrubPreview && !demoPaused && (!panel || panel === "info" || panel === "settings")}
+      scrubPreview={scrubPreview}
       sourceRevision={sourceRevision}
       getPlaybackTime={getPlaybackTime}
       onTelemetry={setTelemetry}
@@ -450,9 +608,7 @@ export function AudioVisualizerStudio() {
       renderNowRef={renderNowRef}
       resetAnalysisRef={resetAnalysisRef}
       outputMode={
-        (outputPrimed &&
-          recorderStatus !== "ready" &&
-          recorderStatus !== "error") ||
+        (outputPrimed && recorderStatus !== "ready" && recorderStatus !== "error") ||
         recorderStatus === "preparing" ||
         recorderStatus === "recording"
           ? "export"
@@ -461,15 +617,33 @@ export function AudioVisualizerStudio() {
     />
   );
 
-  const busy = audioStatus === "loading" || loadingReference !== null;
   const error = uiError ?? audioError;
-  const activeReference = activeReferenceId ? findReferenceSignal(activeReferenceId) : null;
-
   useEffect(() => {
-    const themeColor = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-    if (!themeColor) return;
-    themeColor.content = hasSource ? BRAND_PIGMENTS.background : BRAND_PIGMENTS.reference;
-  }, [hasSource]);
+    if (error) setPanel(null);
+  }, [error]);
+  useEffect(() => {
+    if (panel !== "link") setStartingLink("");
+  }, [panel]);
+  const reference = activeReferenceId ? findReferenceSignal(activeReferenceId) : null;
+  const title = demo
+    ? "Blue Hour"
+    : (libraryTrack?.title ?? reference?.name ?? fileName ?? (sourceMode === "microphone" ? "Microphone" : "System audio"));
+  const subtitle = demo
+    ? "Demo track"
+    : libraryTrack?.focus ?? (linked ? "Audio link" : reference
+      ? "Built-in reference"
+      : isLive
+        ? "Live input"
+        : "Local file");
+  const closePanel = () => setPanel(null);
+  const openTracks = () => {
+    setStartingLink("");
+    setPanel("tracks");
+  };
+  const chooseFile = () => {
+    setPanel(null);
+    fileInputRef.current?.click();
+  };
 
   return (
     <div
@@ -478,65 +652,176 @@ export function AudioVisualizerStudio() {
       onDragOver={(event) => event.preventDefault()}
       onDrop={handleDrop}
     >
-      {hasSource ? (
-        <main className="studio-shell">
-          <StudioHeader
-            fileName={fileName ?? (isLive ? "Live signal" : "Untitled signal")}
-            sourceMode={sourceMode}
-            isReferenceSignal={activeReference !== null}
-            isPlaying={isPlaying}
-            onExit={exitStudio}
-            onSnapshot={takeSnapshot}
-            onFullscreen={requestFullscreen}
-            onExport={openExport}
+      <main className={editing ? "studio-shell is-editing" : "studio-shell"}>
+        <StudioHeader
+          busy={busy}
+          editing={editing}
+          hasSequence={Boolean(sequence)}
+          canSequence={!isLive && trackDuration > 0}
+          onSequence={toggleEditor}
+          onTracks={openTracks}
+          onLink={() => { setStartingLink(""); setPanel("link"); }}
+          onChooseFile={chooseFile}
+          onSystemCapture={() => void startSystemCapture()}
+          onMicrophone={() => void startMicrophone()}
+          onCompare={() => {
+            if (isPlaying) pause();
+            setPanel("compare");
+          }}
+        />
+        <StudioStage
+          containerRef={stageRef}
+          visualizer={visualizer}
+          settings={visibleSettings}
+          demo={!hasSource && !scrubPreview}
+          editing={editing}
+          paused={hasSource || scrubPreview ? !isPlaying : demoPaused}
+          onToggle={() =>
+            hasSource || scrubPreview ? void togglePrimaryPlayback() : setDemoPaused((paused) => !paused)
+          }
+          levels={hasSource || scrubPreview ? telemetry.bandLevels : null}
+          onPrism={() => updateSettings({ prism: !settings.prism })}
+          onInfo={() => setPanel("info")}
+          onSettings={() => setPanel("settings")}
+          onCapture={() => setPanel("capture")}
+          onFullscreen={requestFullscreen}
+        />
+        <TransportBar
+          title={title}
+          subtitle={subtitle}
+          busy={busy}
+          live={isLive}
+          isPlaying={isPlaying}
+          currentTime={trackTime}
+          duration={trackDuration}
+          sequence={sequence}
+          peaks={demo ? DEMO_PEAKS : waveformPeaks}
+          volume={volume}
+          loop={loop}
+          onLoop={() => setLoop(!loop)}
+          onVolume={setVolume}
+          onChoose={openTracks}
+          onPlayPause={() => void togglePrimaryPlayback()}
+          onStop={exitStudio}
+          onSeek={seekTrack}
+        />
+        {editing && (
+          <SequenceEditor
+            history={history}
+            cues={cues}
+            settings={visibleSettings}
+            time={trackTime}
+            duration={trackDuration}
+            playing={isPlaying}
+            enabled={autoSequence}
+            onEdit={dispatch}
+            onClose={toggleEditor}
+            onToggle={toggleSequence}
+            onSeek={seekTrack}
+            onError={setUiError}
+            onLoad={(score) => {
+              if (isPlaying) pause();
+              seekTrack(0);
+              applyScore(score);
+            }}
           />
-          <SceneRail value={settings.scene} onChange={selectScene} />
-          <StudioStage
-            containerRef={stageRef}
-            visualizer={visualizer}
-            settings={settings}
-            telemetry={telemetry}
-            sourceMode={sourceMode}
-            isReferenceSignal={activeReference !== null}
-            fileName={fileName ?? "Live signal"}
-            isPlaying={isPlaying}
-          />
-          <TransportBar
-            sourceMode={sourceMode}
-            isPlaying={isPlaying}
-            currentTime={currentTime}
-            duration={duration}
-            peaks={waveformPeaks}
-            onPlayPause={() => void togglePrimaryPlayback()}
-            onStop={stopWithAnalysisReset}
-            onSeek={seekWithAnalysisReset}
-          />
+        )}
+        <SceneRail value={visibleSettings.scene} onChange={selectScene} />
+        {error && (
+          <div className="studio-error-banner" role="alert">
+            {error}
+            <button
+              type="button"
+              aria-label="Dismiss error"
+              onClick={() => {
+                if (uiError) setUiError(null);
+                else dismissError();
+              }}
+            >
+              <Icon name="close" size={16} />
+            </button>
+          </div>
+        )}
+      </main>
+
+      {panel === "compare" && (
+        <CompareDialog onClose={closePanel} initialScene={visibleSettings.scene} volume={volume} />
+      )}
+      {(panel === "settings" || panel === "info") && (
+        <StudioDialog
+          title={panel === "settings" ? "Visual settings" : findScene(visibleSettings.scene).name}
+          drawer
+          onClose={closePanel}
+        >
+          {panel === "settings" && sequenceControl}
           <InspectorPanel
-            settings={settings}
+            section={panel}
+            settings={visibleSettings}
             telemetry={telemetry}
+            previewingCue={Boolean(scrubPreview)}
             sourceMode={sourceMode}
             captureSettings={captureSettings}
             sourceDetails={sourceDetails}
-            referenceSignal={activeReference}
+            referenceSignal={reference}
+            trackDescription={libraryTrack?.description}
+            soundMap={demo || reference ? null : soundMap}
             onChange={updateSettings}
-            onReset={() => setSettings(DEFAULT_VISUAL_SETTINGS)}
+            onReset={() => {
+              setSettings({ ...DEFAULT_VISUAL_SETTINGS, scene: visibleSettings.scene });
+            }}
           />
-          {error ? <div className="studio-error-banner" role="alert">{error}</div> : null}
-        </main>
-      ) : (
-        <SourcePicker
-          preview={visualizer}
-          telemetry={telemetry}
-          demoPaused={demoPaused}
-          busy={busy}
-          loadingReference={loadingReference}
-          error={error}
-          onToggleDemo={() => setDemoPaused((paused) => !paused)}
-          onChooseFile={() => fileInputRef.current?.click()}
-          onChooseReference={(id) => void openReferenceSignal(id)}
-          onSystemCapture={() => void startSystemCapture()}
-          onMicrophone={() => void startMicrophone()}
-        />
+        </StudioDialog>
+      )}
+      {(panel === "tracks" || panel === "link") && (
+        <StudioDialog title="Track library" focusLink={panel === "link"} onClose={closePanel}>
+          <SourcePicker
+            startingLink={startingLink}
+            primeAudio={primeAudio}
+            onChooseTrack={playFromLibrary}
+            onChooseLink={playFromLibrary}
+            onSystem={() => { setPanel(null); void startSystemCapture(true); }}
+            onStop={
+              hasSource
+                ? () => {
+                    if (isLive) exitStudio();
+                    else {
+                      stop();
+                      resetAnalysisRef.current?.();
+                      setPanel(null);
+                    }
+                  }
+                : undefined
+            }
+            onChooseSecondCut={openSecondCut}
+            onChooseFile={chooseFile}
+            onChooseReference={(id) => {
+              setPanel(null);
+              void openReferenceSignal(id);
+            }}
+          />
+        </StudioDialog>
+      )}
+      {panel === "capture" && (
+        <StudioDialog title="Capture" onClose={closePanel}>
+          {sequenceControl}
+          <div className="track-picker">
+            <button type="button" onClick={takeSnapshot}>
+              <Icon name="camera" />
+              <strong>Save a PNG snapshot</strong>
+              <small>S</small>
+            </button>
+            <button type="button" onClick={openExport} disabled={busy}>
+              <Icon name="video" />
+              <strong>Render video with audio</strong>
+              <small>E</small>
+            </button>
+            <p>
+              {hasSource
+                ? "Snapshots save only the artwork. Videos include the original audio."
+                : "Save the synthetic preview or render a video from the Blue Hour demo track."}
+            </p>
+          </div>
+        </StudioDialog>
       )}
 
       <input
@@ -546,7 +831,16 @@ export function AudioVisualizerStudio() {
         accept={ACCEPTED_AUDIO}
         onChange={handleFileInput}
       />
-      <audio ref={audioRef} className="sr-only" preload="metadata" />
+      <audio
+        ref={audioRef}
+        className="sr-only"
+        preload="metadata"
+        loop={loop && !exportOpen}
+        onSeeked={(event) => {
+          if (event.currentTarget.loop && event.currentTarget.currentTime < 0.15)
+            resetAnalysisRef.current?.();
+        }}
+      />
 
       {dragging ? (
         <div className="drop-overlay" role="presentation">
@@ -558,36 +852,50 @@ export function AudioVisualizerStudio() {
         </div>
       ) : null}
 
-      {hasSource && sourceMode !== "none" ? (
+      {exportOpen && (
         <ExportDialog
-          open={exportOpen}
           sourceMode={sourceMode}
-          status={recorderStatus}
-          progress={recorderProgress}
-          elapsed={recorderElapsed}
-          error={recorderError}
-          notice={recorderNotice}
-          downloadUrl={downloadUrl}
-          mimeType={recorderMimeType}
-          extension={extension}
+          canRenderFilm={filmAvailable}
+          offline={offline}
+          onModeChange={(selected) => {
+            resetFilm();
+            resetRecording();
+            setPreferFilm(selected);
+          }}
+          status={offline ? film.status : recorderStatus}
+          progress={offline ? film.progress : recorderProgress}
+          elapsed={offline ? film.progress * duration : recorderElapsed}
+          error={offline ? film.error : recorderError}
+          notice={offline ? null : recorderNotice}
+          downloadUrl={offline ? film.downloadUrl : downloadUrl}
+          mimeType={offline ? "video/webm" : recorderMimeType}
+          extension={offline ? "webm" : extension}
           fileName={fileName ?? "live-signal"}
           aspect={settings.aspect}
           onAspectChange={(aspect) => updateSettings({ aspect })}
-          onStart={beginRecording}
+          onStart={offline ? beginFilm : beginRecording}
           onStop={stopRecording}
           onCancel={() => {
+            if (offline) return resetFilm();
             outputModeSignalRef.current = "preview";
             setOutputPrimed(false);
             cancelRecording();
           }}
           onReset={() => {
+            if (offline) return resetFilm();
             outputModeSignalRef.current = "preview";
             setOutputPrimed(false);
             resetRecording();
           }}
-          onClose={() => setExportOpen(false)}
+          onClose={() => {
+            if (sourceMode === "none") {
+              resetRecording();
+              resetFilm();
+            }
+            setExportOpen(false);
+          }}
         />
-      ) : null}
+      )}
     </div>
   );
 }

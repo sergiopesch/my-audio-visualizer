@@ -6,8 +6,10 @@ import { ASPECTS, type AspectId } from "@/lib/visualizer/types";
 import { Icon } from "./Icons";
 
 interface ExportDialogProps {
-  open: boolean;
-  sourceMode: "file" | "system" | "microphone";
+  sourceMode: "file" | "system" | "microphone" | "none";
+  canRenderFilm: boolean;
+  offline: boolean;
+  onModeChange: (offline: boolean) => void;
   status: RecorderStatus;
   progress: number;
   elapsed: number;
@@ -49,8 +51,10 @@ function formatName(mimeType: string): string {
 }
 
 export function ExportDialog({
-  open,
   sourceMode,
+  canRenderFilm,
+  offline,
+  onModeChange,
   status,
   progress,
   elapsed,
@@ -105,12 +109,9 @@ export function ExportDialog({
 
   useEffect(() => {
     const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    if (!open && dialog.open) dialog.close();
-  }, [open]);
-
-  if (!open) return null;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, []);
 
   return (
     <dialog
@@ -123,14 +124,11 @@ export function ExportDialog({
         }
         onClose();
       }}
-      onClose={() => {
-        if (open && !recording) onClose();
-      }}
       aria-labelledby="export-title"
     >
       <div className="export-dialog-header">
         <div>
-          <span className="eyebrow">OUTPUT / REAL-TIME RENDER</span>
+          <span className="eyebrow">{offline ? "OFFLINE / 30 FPS" : "REAL-TIME RECORDING"}</span>
           <h2 id="export-title">Render the performance</h2>
         </div>
         <button type="button" className="icon-button" onClick={onClose} disabled={recording} aria-label="Close export dialog">
@@ -140,19 +138,18 @@ export function ExportDialog({
 
       {status === "ready" && downloadUrl ? (
         <div className="export-ready-panel">
-          <span className="export-ready-mark">
-            <Icon name="check" size={30} />
-          </span>
+          <video className="film-preview" src={downloadUrl} controls playsInline preload="metadata"
+            aria-label="Preview the rendered video" />
           <h3>Your visual is ready.</h3>
-          <p>The recording uses the same scene, fixed optical system and audio graph as the live stage.</p>
+          <p>{offline ? "All frames rendered locally at 30 fps with stereo audio." : "Your recording includes the original audio."}</p>
           {notice ? <p className="export-completion-notice" role="status">{notice}</p> : null}
           <a className="export-download-link" href={downloadUrl} download={downloadName(fileName, extension)}>
             <Icon name="download" />
             DOWNLOAD {extension.toUpperCase()}
           </a>
-          <button type="button" className="text-button" onClick={onReset}>
-            RECORD ANOTHER
-          </button>
+          {sourceMode !== "none" && <button type="button" className="text-button" onClick={onReset}>
+            RENDER ANOTHER
+          </button>}
         </div>
       ) : (
         <>
@@ -187,16 +184,26 @@ export function ExportDialog({
 
             <section className="export-format-section" aria-labelledby="export-behavior-title">
               <h3 id="export-behavior-title">02 / CAPTURE</h3>
+              {canRenderFilm && (
+                <div className="output-modes">
+                  <button type="button" disabled={recording} aria-pressed={offline}
+                    onClick={() => onModeChange(true)}>Frame by frame</button>
+                  <button type="button" disabled={recording} aria-pressed={!offline}
+                    onClick={() => onModeChange(false)}>Real time</button>
+                </div>
+              )}
               <div className="export-behavior-card">
                 <span className={`record-orbit${recording ? " is-recording" : ""}`} aria-hidden="true">
                   <i />
                 </span>
                 <div>
-                  <strong>{fileMode ? "Full track from 00:00" : "Live performance"}</strong>
+                  <strong>{offline ? "Full track · Every frame" : fileMode ? "Full track from 0:00" : "Live performance"}</strong>
                   <p>
-                    {fileMode
-                      ? "Playback and recording start together, then stop automatically at the end."
-                      : "Capture continues until you press stop. Audio never leaves this device."}
+                    {offline
+                      ? "Render quietly on this device. Your sequence and fades follow the track, even on a slower computer."
+                      : fileMode
+                        ? "Plays from the beginning. Frame rate depends on your device. Recording stops at the end or after 10 minutes."
+                        : "Capture continues until you stop or reach 10 minutes. Audio stays on this device."}
                   </p>
                 </div>
               </div>
@@ -206,7 +213,7 @@ export function ExportDialog({
               <div className="recording-progress" aria-live="polite">
                 <div className="recording-progress-line">
                   <span className="recording-dot" />
-                  <strong>{status === "preparing" ? "PREPARING" : "RECORDING"}</strong>
+                  <strong>{status === "preparing" ? "PREPARING" : offline ? "RENDERING" : "RECORDING"}</strong>
                   <time>{formatElapsed(elapsed)}</time>
                 </div>
                 <div
@@ -227,7 +234,7 @@ export function ExportDialog({
           </div>
 
           <div className="export-dialog-footer">
-            <p>{formatName(mimeType)}</p>
+            <p>{offline ? "WEBM · 30 FPS · STEREO" : formatName(mimeType)}</p>
             {recording ? (
               <div>
                 <button type="button" className="text-button" onClick={onCancel}>
@@ -241,7 +248,7 @@ export function ExportDialog({
                 ) : null}
               </div>
             ) : (
-              <button type="button" className="export-confirm-button" onClick={onStart} autoFocus>
+              <button type="button" className="export-confirm-button" onClick={onStart} disabled={sourceMode === "none"}>
                 <span className="recording-dot" />
                 START RENDER
               </button>

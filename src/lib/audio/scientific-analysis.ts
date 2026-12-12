@@ -132,10 +132,10 @@ export class RhythmPeriodicityTracker {
   private periodicitySeconds = 0;
   private periodicityEvidence = 0;
 
-  constructor(
-    private readonly sampleRateHz = RHYTHM_SAMPLE_RATE_HZ,
-    historySeconds = 8,
-  ) {
+  private readonly sampleRateHz: number;
+
+  constructor(sampleRateHz = RHYTHM_SAMPLE_RATE_HZ, historySeconds = 8) {
+    this.sampleRateHz = sampleRateHz;
     this.values = new Float32Array(Math.max(64, Math.round(sampleRateHz * historySeconds)));
     this.transientCandidates = new Uint8Array(this.values.length);
     this.correlations = new Float32Array(Math.round((sampleRateHz * 60) / 50) + 1);
@@ -384,10 +384,12 @@ export class SelfSimilarityTracker {
   private count = 0;
   private recurrence = 0;
 
-  constructor(
-    private readonly bandCount: number,
-    private readonly recurrenceExclusionFrames = RECURRENCE_EXCLUSION_FRAMES,
-  ) {
+  private readonly bandCount: number;
+  private readonly recurrenceExclusionFrames: number;
+
+  constructor(bandCount: number, recurrenceExclusionFrames = RECURRENCE_EXCLUSION_FRAMES) {
+    this.bandCount = bandCount;
+    this.recurrenceExclusionFrames = recurrenceExclusionFrames;
     if (!Number.isInteger(recurrenceExclusionFrames) || recurrenceExclusionFrames < 0) {
       throw new RangeError("recurrenceExclusionFrames must be a non-negative integer");
     }

@@ -16,8 +16,15 @@ export const BRAND_PIGMENTS = {
 export const REFERENCE_GEOMETRY_INTENSITY = 0.38;
 
 export interface VisualSettings {
+  presentation: "analysis" | "performance";
   scene: SceneId;
+  transitionSeconds: number;
+  /** Derived from the playhead for a single performance frame. */
+  blendFrom?: SceneId;
+  blendProgress?: number;
   opticalSystem: OpticalSystemId;
+  /** Optional artistic spectral color and resonance geometry, Performance only. */
+  prism?: boolean;
   aspect: AspectId;
   intensity: number;
   bloom: number;
@@ -170,6 +177,8 @@ export const ASPECTS: readonly AspectDefinition[] = [
 
 export const DEFAULT_VISUAL_SETTINGS: VisualSettings = {
   scene: "field",
+  presentation: "performance",
+  transitionSeconds: 0.75,
   opticalSystem: "electric",
   aspect: "landscape",
   intensity: 0.78,

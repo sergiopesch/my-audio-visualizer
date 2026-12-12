@@ -19,12 +19,16 @@ import {
   type VisualSettings,
 } from "@/lib/visualizer/types";
 
+import { bandLevels, type BandLevels } from "@/lib/visualizer/prism";
+import { settingsAt, type Cue } from "@/lib/visualizer/sequence";
+
 const TELEMETRY_INTERVAL_MS = 150;
 const ANALYSIS_INTERVAL_MS = 1_000 / 50;
 const MAX_ANALYSIS_STEP_MS = 100;
 
 export interface Telemetry {
   renderer: RendererKind;
+  bandLevels: BandLevels;
   /** Root-mean-square digital amplitude in the normalized 0..1 range. */
   energy: number;
   peak: number;
@@ -51,14 +55,17 @@ export interface Telemetry {
   fftSize: number;
   silent: boolean;
   fps: number;
+  measuredAnalysisHz: number;
 }
 
 export interface VisualizerCanvasProps {
   canvasRef: RefObject<HTMLCanvasElement | null>;
   analyserRef: RefObject<AnalyserNode | null>;
   settings: VisualSettings;
+  sequence?: readonly Cue[];
+  scrubPreview?: { frame: FeatureFrame; time: number } | null;
   mode: "demo" | "live";
-  sourceProvenance?: "user-source" | "built-in-reference";
+  sourceProvenance?: "user-source" | "built-in-reference" | "demo-track" | "linked-track" | "library-track";
   active: boolean;
   sourceRevision: number;
   getPlaybackTime: () => number;
@@ -113,6 +120,14 @@ function syncBackingDimensions(
   if (outputMode === "preview") {
     const cssWidth = previewDimensions.cssWidth || aspect.width;
     const cssHeight = previewDimensions.cssHeight || aspect.height;
+    if (settings.presentation === "performance" && settings.aspect === "landscape") {
+      const ratio = Math.min(previewDimensions.pixelRatio, Math.sqrt(2_400_000 / (cssWidth * cssHeight)));
+      const targetWidth = Math.max(2, Math.round(cssWidth * ratio));
+      const targetHeight = Math.max(2, Math.round(cssHeight * ratio));
+      if (canvas.width !== targetWidth) canvas.width = targetWidth;
+      if (canvas.height !== targetHeight) canvas.height = targetHeight;
+      return;
+    }
     const fitScale = settings.aspect === "landscape"
       ? cssWidth / aspect.width
       : Math.min(cssWidth / aspect.width, cssHeight / aspect.height);
@@ -145,6 +160,8 @@ export function VisualizerCanvas({
   canvasRef,
   analyserRef,
   settings,
+  sequence,
+  scrubPreview,
   mode,
   sourceProvenance = "user-source",
   active,
@@ -158,6 +175,8 @@ export function VisualizerCanvas({
   resetAnalysisRef,
 }: VisualizerCanvasProps) {
   const settingsRef = useRef(settings);
+  const sequenceRef = useRef(sequence);
+  const scrubPreviewRef = useRef(scrubPreview);
   const effectiveSettingsRef = useRef(settings);
   const reducedMotionRef = useRef(false);
   const activeRef = useRef(active);
@@ -165,6 +184,13 @@ export function VisualizerCanvas({
   const telemetryCallbackRef = useRef(onTelemetry);
   const outputModeRef = useRef(outputMode);
   const runtimeRef = useRef<CanvasRuntime | null>(null);
+  // Shaders and buffers belong to the canvas. A source change only needs
+  // a fresh feature bus and cleared history, not a new WebGL context.
+  const rendererRef = useRef<SpectralRenderer | null>(null);
+  useEffect(() => () => {
+    rendererRef.current?.dispose();
+    rendererRef.current = null;
+  }, [canvasRef]);
 
   useEffect(() => {
     playbackTimeRef.current = getPlaybackTime;
@@ -180,13 +206,15 @@ export function VisualizerCanvas({
   }, [outputMode]);
 
   useEffect(() => {
+    sequenceRef.current = sequence;
+    scrubPreviewRef.current = scrubPreview;
     settingsRef.current = settings;
     effectiveSettingsRef.current = effectiveSettings(
       settings,
       reducedMotionRef.current,
     );
     runtimeRef.current?.renderStill();
-  }, [settings]);
+  }, [settings, sequence, scrubPreview]);
 
   useEffect(() => {
     activeRef.current = active;
@@ -225,6 +253,7 @@ export function VisualizerCanvas({
       pixelRatio: Math.min(window.devicePixelRatio || 1, 1.5),
     };
     let previewDimensionRevision = 0;
+    let lastPresentation: VisualSettings["presentation"] | null = null;
     let lastBackingAspect: VisualSettings["aspect"] | null = null;
     let lastBackingOutputMode: "preview" | "export" | null = null;
     let lastBackingPreviewRevision = -1;
@@ -234,6 +263,7 @@ export function VisualizerCanvas({
       currentOutputMode: "preview" | "export",
     ) => {
       if (
+        currentSettings.presentation === lastPresentation &&
         currentSettings.aspect === lastBackingAspect &&
         currentOutputMode === lastBackingOutputMode &&
         previewDimensionRevision === lastBackingPreviewRevision
@@ -247,6 +277,7 @@ export function VisualizerCanvas({
         currentOutputMode,
         previewDimensions,
       );
+      lastPresentation = currentSettings.presentation;
       lastBackingAspect = currentSettings.aspect;
       lastBackingOutputMode = currentOutputMode;
       lastBackingPreviewRevision = previewDimensionRevision;
@@ -277,7 +308,13 @@ export function VisualizerCanvas({
 
     let renderer: SpectralRenderer;
     try {
-      renderer = createSpectralRenderer(canvas);
+      if (rendererRef.current) {
+        renderer = rendererRef.current;
+        renderer.reset();
+      } else {
+        renderer = createSpectralRenderer(canvas);
+        rendererRef.current = renderer;
+      }
     } catch (error) {
       canvas.dataset.visualizerState = "unavailable";
       console.error("Unable to initialize the visualizer renderer.", error);
@@ -288,7 +325,6 @@ export function VisualizerCanvas({
     try {
       bus = createFeatureBus(mode, analyserRef.current);
     } catch (error) {
-      renderer.dispose();
       canvas.dataset.visualizerState = "unavailable";
       console.error("Unable to initialize audio analysis.", error);
       return;
@@ -306,7 +342,14 @@ export function VisualizerCanvas({
     let telemetryWindowStartedMs = nowMilliseconds();
     let telemetryWindowFrames = 0;
     let measuredFps = 0;
-    let lastReducedMotionFrameMs = Number.NEGATIVE_INFINITY;
+    let analysedFrames = 0;
+    let measuredAnalysisHz = 0;
+    const resetCadence = () => {
+      telemetryWindowStartedMs = nowMilliseconds();
+      telemetryWindowFrames = analysedFrames = 0;
+      measuredFps = measuredAnalysisHz = 0;
+    };
+    let lastDrawTimestampMs = Number.NEGATIVE_INFINITY;
     let contextLost = false;
 
     canvas.dataset.renderer = renderer.kind;
@@ -335,11 +378,11 @@ export function VisualizerCanvas({
       currentOutputMode: "preview" | "export",
     ) => {
       canvas.dataset.outputMode = currentOutputMode;
-      canvas.dataset.analysisSource = mode === "demo"
-        ? "synthetic-preview"
-        : "measured";
+      canvas.dataset.analysisSource = scrubPreviewRef.current ? "cue-preview"
+        : mode === "demo" ? "synthetic-preview" : "measured";
       canvas.dataset.analysisSequence = String(frame.sequence);
       canvas.dataset.scene = currentSettings.scene;
+      canvas.dataset.presentation = currentSettings.presentation;
       canvas.dataset.levelDbFs = frame.levelDbFs.toFixed(3);
       canvas.dataset.peakLinear = frame.peak.toFixed(4);
       canvas.dataset.crestFactor = frame.crestFactor.toFixed(4);
@@ -366,6 +409,7 @@ export function VisualizerCanvas({
         callback({
           renderer: renderer.kind,
           energy,
+          bandLevels: bandLevels(frame),
           peak: frame.peak,
           crestFactor: frame.crestFactor,
           levelDbFs: frame.levelDbFs,
@@ -390,6 +434,7 @@ export function VisualizerCanvas({
           fftSize: frame.fftSize,
           silent: frame.isSilent,
           fps: measuredFps,
+          measuredAnalysisHz,
         });
       } catch (error) {
         console.error("The visualizer telemetry callback failed.", error);
@@ -405,15 +450,16 @@ export function VisualizerCanvas({
       telemetryWindowFrames += 1;
       if (timestampMs - lastTelemetryTimestampMs < TELEMETRY_INTERVAL_MS) return;
 
-      const elapsedMs = timestampMs - telemetryWindowStartedMs;
-      if (elapsedMs > 0) {
-        const windowFps = (telemetryWindowFrames * 1000) / elapsedMs;
-        measuredFps = measuredFps === 0
-          ? windowFps
-          : measuredFps * 0.65 + windowFps * 0.35;
+      // Use the same wall clock for both rates. RAF timestamps can predate
+      // the previous draw on a busy GPU and a single frame is very noisy.
+      const now = nowMilliseconds();
+      const elapsedMs = now - telemetryWindowStartedMs;
+      if (elapsedMs >= 1_000) {
+        measuredFps = telemetryWindowFrames * 1000 / elapsedMs;
+        measuredAnalysisHz = analysedFrames * 1000 / elapsedMs;
+        telemetryWindowStartedMs = now;
+        telemetryWindowFrames = analysedFrames = 0;
       }
-      telemetryWindowStartedMs = timestampMs;
-      telemetryWindowFrames = 0;
       publishFrameData(frame, currentSettings, currentOutputMode);
       lastTelemetryTimestampMs = timestampMs;
       emitTelemetry(frame);
@@ -436,13 +482,22 @@ export function VisualizerCanvas({
     const renderFrame = (animated: boolean, timestampMs: number) => {
       if (!bus) return;
 
-      const frame = bus.frame;
-      const currentSettings = effectiveSettingsRef.current;
+      const preview = scrubPreviewRef.current;
+      const frame = preview?.frame ?? bus.frame;
+      // Sample cues against media time on the frame being drawn. React's
+      // timeupdate used by the transport can lag behind by several frames.
+      const time = preview?.time ?? readShaderTime(frame);
+      const cues = sequenceRef.current;
+      const base = effectiveSettingsRef.current;
+      const currentSettings = cues ? settingsAt(cues, time, base) : base;
       const currentOutputMode = outputModeSignal?.current ?? outputModeRef.current;
       syncBackingDimensionsIfNeeded(currentSettings, currentOutputMode);
-      renderer.render(frame, currentSettings, readShaderTime(frame));
+      renderer.render(frame, currentSettings, time);
 
-      if (animated) {
+      if (preview) {
+        publishFrameData(frame, currentSettings, currentOutputMode);
+        emitTelemetry(frame);
+      } else if (animated) {
         reportAnimatedFrame(frame, currentSettings, currentOutputMode, timestampMs);
       } else {
         reportStillFrame(frame, currentSettings, currentOutputMode, timestampMs);
@@ -479,6 +534,7 @@ export function VisualizerCanvas({
       if (bus.frame.sequence === 0) {
         lastAnalysisWallTimestampMs = wallTimestampMs;
         bus.update(analysisClockMs);
+        analysedFrames++;
         return;
       }
 
@@ -487,13 +543,15 @@ export function VisualizerCanvas({
         return;
       }
 
-      const elapsedMs = Math.min(
-        MAX_ANALYSIS_STEP_MS,
-        Math.max(0, wallTimestampMs - lastAnalysisWallTimestampMs),
-      );
+      // A throttled interval may fire just after a draw refreshed stale data.
+      // Keep one reading and retain the real elapsed time for the next step.
+      const elapsed = wallTimestampMs - lastAnalysisWallTimestampMs;
+      if (elapsed < ANALYSIS_INTERVAL_MS / 2) return;
+      const elapsedMs = Math.min(MAX_ANALYSIS_STEP_MS, elapsed);
       lastAnalysisWallTimestampMs = wallTimestampMs;
       analysisClockMs += elapsedMs;
       bus.update(analysisClockMs);
+      analysedFrames++;
     };
 
     const scheduleAnalysis = () => {
@@ -520,7 +578,7 @@ export function VisualizerCanvas({
     };
 
     const renderStill = () => {
-      if (disposed || failed || !bus) return;
+      if (disposed || failed || !bus || contextLost) return;
       try {
         renderFrame(false, nowMilliseconds());
       } catch (error) {
@@ -549,17 +607,30 @@ export function VisualizerCanvas({
         return;
       }
 
-      if (
-        reducedMotionRef.current &&
-        timestampMs - lastReducedMotionFrameMs < 100
-      ) {
+      // CPU rasterization shares the main thread with the 50 Hz analyser.
+      // Reserve time for samples between frames on the software path.
+      const software = renderer.kind === "canvas2d" &&
+        effectiveSettingsRef.current.presentation === "performance";
+      const preview = (outputModeSignal?.current ?? outputModeRef.current) === "preview";
+      const limitRate = software || (preview && mode === "demo");
+      const minInterval = reducedMotionRef.current ? 100 : limitRate ? 1000 / 30 - 1 : 0;
+      if (timestampMs - lastDrawTimestampMs < minInterval) {
         animationFrameId = requestAnimationFrame(animate);
         return;
       }
-      lastReducedMotionFrameMs = timestampMs;
-
       try {
+        if (preview && renderer.previewPending?.()) {
+          scheduleAnimation();
+          return;
+        }
+        // Browsers can prioritise painting over interval tasks on a busy GPU.
+        // Refresh once if overdue, never replay fabricated intermediate samples.
+        const now = nowMilliseconds();
+        if (lastAnalysisWallTimestampMs !== null &&
+          now - lastAnalysisWallTimestampMs > ANALYSIS_INTERVAL_MS * 1.5) runAnalysis(now);
+        lastDrawTimestampMs = timestampMs;
         renderFrame(true, timestampMs);
+        if (preview) renderer.markPreview?.();
       } catch (error) {
         failRuntime(error);
         return;
@@ -577,19 +648,19 @@ export function VisualizerCanvas({
         analysisClockMs = 0;
         lastAnalysisWallTimestampMs = null;
         lastPlaybackTimeSeconds = 0;
-        measuredFps = 0;
+        resetCadence();
         renderStill();
       },
       setActive(nextActive) {
         if (nextActive) {
-          telemetryWindowStartedMs = nowMilliseconds();
-          telemetryWindowFrames = 0;
+          resetCadence();
           scheduleAnalysis();
           scheduleAnimation();
         } else {
           stopAnimation();
           stopAnalysis();
-          measuredFps = 0;
+          resetCadence();
+          lastTelemetryTimestampMs = Number.NEGATIVE_INFINITY;
           renderStill();
         }
       },
@@ -603,6 +674,7 @@ export function VisualizerCanvas({
         stopAnimation();
         stopAnalysis();
       } else if (activeRef.current) {
+        resetCadence();
         scheduleAnalysis();
         scheduleAnimation();
       } else {
@@ -622,10 +694,13 @@ export function VisualizerCanvas({
       if (disposed) return;
       try {
         renderer.dispose();
+        rendererRef.current = null;
         renderer = createSpectralRenderer(canvas);
+        rendererRef.current = renderer;
         canvas.dataset.renderer = renderer.kind;
         canvas.dataset.visualizerState = bus ? "ready" : "waiting-for-audio";
         contextLost = false;
+        resetCadence();
         failed = false;
         renderStill();
         scheduleAnalysis();
@@ -697,7 +772,6 @@ export function VisualizerCanvas({
         resetAnalysisRef.current = null;
       }
       bus?.dispose();
-      renderer.dispose();
       delete canvas.dataset.renderer;
       delete canvas.dataset.visualizerState;
       delete canvas.dataset.outputMode;
@@ -732,7 +806,9 @@ export function VisualizerCanvas({
 
   const aspect = findAspect(settings.aspect);
   const stateLabel = active ? "active" : "paused";
-  const contentLabel = mode === "demo"
+  const contentLabel = scrubPreview
+    ? "Paused visualization measured at the selected cue"
+    : mode === "demo"
     ? `Synthetic feature preview, not measured audio, ${stateLabel}`
     : sourceProvenance === "built-in-reference"
       ? `Built-in reference signal visualization, measured through the audio analysis path, ${stateLabel}`
@@ -747,7 +823,8 @@ export function VisualizerCanvas({
       style={{ aspectRatio: `${aspect.width} / ${aspect.height}` }}
       role="img"
       aria-label={contentLabel}
-      data-source-provenance={mode === "demo" ? "synthetic-preview" : sourceProvenance}
+      data-prism={Boolean(settings.prism && settings.presentation === "performance")}
+      data-source-provenance={mode === "demo" ? scrubPreview ? "demo-track" : "synthetic-preview" : sourceProvenance}
     >
       Audio visualization. Your browser does not support the canvas element.
     </canvas>

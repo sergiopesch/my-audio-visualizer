@@ -10,10 +10,12 @@ import {
   type KeyboardEvent,
   type PointerEvent,
 } from "react";
-import { BRAND_PIGMENTS } from "@/lib/visualizer/types";
+import { sceneAt, type Cue } from "@/lib/visualizer/sequence";
+import { BRAND_PIGMENTS, findScene } from "@/lib/visualizer/types";
 
 export interface WaveformTimelineProps {
   peaks: number[];
+  sequence?: readonly Cue[];
   currentTime: number;
   duration: number;
   onSeek: (time: number) => void;
@@ -22,7 +24,7 @@ export interface WaveformTimelineProps {
 
 const MAX_DEVICE_PIXEL_RATIO = 2;
 const TARGET_BAR_STRIDE = 4;
-const BAR_WIDTH_RATIO = 0.56;
+const BAR_WIDTH_RATIO = 0.43;
 
 function clamp(value: number, minimum: number, maximum: number) {
   return Math.min(maximum, Math.max(minimum, value));
@@ -75,37 +77,33 @@ function drawPlayhead(
   color: string,
   isDisabled: boolean,
 ) {
-  const playheadX = progress * width;
-  const crispPlayheadX = Math.round(playheadX * devicePixelRatio) / devicePixelRatio;
-
+  const x = Math.round(progress * (width - 3) * devicePixelRatio) / devicePixelRatio;
   context.save();
-  context.globalAlpha = isDisabled ? 0.35 : 0.96;
+  context.globalAlpha = isDisabled ? 0.35 : 1;
   context.fillStyle = color;
-  context.shadowBlur = isDisabled ? 0 : 10;
-  context.shadowColor = color;
-  context.fillRect(crispPlayheadX - 0.5, 0, 1, height);
-  context.shadowBlur = 0;
   context.beginPath();
-  context.arc(crispPlayheadX, height / 2, 2.5, 0, Math.PI * 2);
+  context.roundRect(x, height * 0.13, 3, height * 0.74, 1.5);
   context.fill();
   context.restore();
 }
 
 export function WaveformTimeline({
   peaks,
+  sequence,
   currentTime,
   duration,
   onSeek,
   disabled = false,
 }: WaveformTimelineProps) {
   const rangeId = useId();
-  const descriptionId = useId();
+
   const surfaceRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const draggingRef = useRef(false);
   const drawRef = useRef<() => void>(() => undefined);
   const resizeFrameRef = useRef<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [pointer, setPointer] = useState<number | null>(null);
 
   const safeDuration = Math.max(0, finiteOrZero(duration));
   const safeCurrentTime = clamp(finiteOrZero(currentTime), 0, safeDuration);
@@ -306,11 +304,14 @@ export function WaveformTimeline({
 
   const handlePointerMove = useCallback(
     (event: PointerEvent<HTMLDivElement>) => {
-      if (!draggingRef.current || !event.isPrimary) return;
+      if (!event.isPrimary || interactionDisabled) return;
+      const bounds = event.currentTarget.getBoundingClientRect();
+      if (bounds.width) setPointer(clamp((event.clientX - bounds.left) / bounds.width, 0, 1));
+      if (!draggingRef.current) return;
       event.preventDefault();
       seekFromClientX(event.clientX);
     },
-    [seekFromClientX],
+    [interactionDisabled, seekFromClientX],
   );
 
   const finishPointerInteraction = useCallback(
@@ -320,6 +321,7 @@ export function WaveformTimeline({
       if (commitPosition) seekFromClientX(event.clientX);
       draggingRef.current = false;
       setIsDragging(false);
+      setPointer(null);
 
       if (event.currentTarget.hasPointerCapture(event.pointerId)) {
         event.currentTarget.releasePointerCapture(event.pointerId);
@@ -381,32 +383,30 @@ export function WaveformTimeline({
       data-disabled={interactionDisabled ? "true" : undefined}
       data-dragging={isDragging ? "true" : undefined}
     >
-      <div className="waveform-timeline__header">
-        <label htmlFor={rangeId}>
-          Playback position
-        </label>
-        <output
-          className="waveform-timeline__timecode"
-          htmlFor={rangeId}
-          id={descriptionId}
-        >
-          <span>{currentLabel}</span>
-          <span aria-hidden="true">
-            {" / "}
-          </span>
-          <span>{durationLabel}</span>
-        </output>
-      </div>
-
+      <label className="sr-only" htmlFor={rangeId}>Playback position</label>
+      <span aria-hidden="true">{currentLabel}</span>
       <div
         className="waveform-timeline__surface"
         onLostPointerCapture={(event) => finishPointerInteraction(event, false)}
         onPointerCancel={(event) => finishPointerInteraction(event, false)}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
+        onPointerLeave={() => setPointer(null)}
         onPointerUp={(event) => finishPointerInteraction(event, true)}
         ref={surfaceRef}
       >
+        {pointer !== null && !interactionDisabled && (
+          <span className="seek-tip" aria-hidden="true" style={{ left: `${pointer * 100}%` }}>
+            <span style={{ transform: `translateX(-${pointer * 100}%)` }}>
+              {formatTime(pointer * safeDuration)}
+              {sequence?.length ? " · " + findScene(sceneAt(sequence, pointer * safeDuration, "field")).name : ""}
+            </span>
+          </span>
+        )}
+        {sequence?.map((cue) => (
+          <i aria-hidden="true" key={cue.at} className="scene-cue"
+            style={{ left: `${cue.at * 100 / safeDuration}%` }} />
+        ))}
         <canvas
           aria-hidden="true"
           className="waveform-timeline__canvas"
@@ -414,8 +414,8 @@ export function WaveformTimeline({
         />
       </div>
 
+      <span aria-hidden="true">{durationLabel}</span>
       <input
-        aria-describedby={descriptionId}
         aria-valuetext={`${currentLabel} of ${durationLabel}`}
         className="waveform-timeline__range"
         disabled={interactionDisabled}

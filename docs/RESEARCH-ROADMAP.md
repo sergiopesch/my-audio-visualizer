@@ -4,7 +4,11 @@
 
 I ran this research pass on 1 August 2026 because I do not want AV/01 to become a catalogue of impressive-looking effects. A new scene earns its place only when it asks a genuinely different question about sound, exposes the transform behind it and survives a matched control.
 
-## What changed now
+## December 2026 studio update
+
+Performance now includes [Prism](SCIENCE.md#performance-mapping), six compositions, editable cue sequences, direct audio links and deterministic frame export. The five Analysis plots retain their original reference colors and measurement contracts. The priorities are sustained timing under load, physical capture devices, assistive technology and a second browser engine. The [validation record](VALIDATION.md) separates simulated input checks from physical-device evidence.
+
+## August 2026 analysis baseline
 
 These improvements strengthen the current five scenes without changing their validated DSP thresholds:
 
@@ -21,11 +25,11 @@ These improvements strengthen the current five scenes without changing their val
 - The time-domain display now retains ordered block extrema, so high-frequency signals cannot cancel to a flat trace through whole-cycle block averaging.
 - The high-frequency Field overlay is positioned from the configured cutoff on the actual ERB layout rather than a fixed screen coordinate.
 
-## The current public demonstration and next experiment
+## The public demonstration and paired experiments
 
 The first demonstration layer now ships: five on-demand reference signals select the relevant scene and publish what to listen for, what to watch and what stays controlled. Their headers, hashes and core signal properties are executable tests.
 
-The highest-value product addition is not a sixth scene. It is a true paired **Experiment / Compare** view built from the existing deterministic controls. It should expose both the positive signal and its matched negative control side by side, retain numerical observations and make the following comparisons directly falsifiable:
+The [Compare view](EXPERIMENTS.md) now exposes five paired controls. Audition both files, inspect their plots and check the observed values against the stated tolerances. The calculations use the original quantized samples before playback.
 
 | Comparison | Expected selectivity | Expected invariant |
 | --- | --- | --- |
@@ -33,13 +37,13 @@ The highest-value product addition is not a sixth scene. It is a true paired **E
 | A3 / A4 | Spectrum and waveform period change | Tonal Orbit's strongest class remains A |
 | Waveform / polarity inverse | Temporal trace mirrors | RMS, peak and crest remain stable |
 | Periodic / jittered equal-count pulses | Periodicity index separates | Candidate event count stays matched |
-| A–B–A / A–B–C | Off-diagonal similarity separates | Per-frame ERB-shape vocabulary stays fixed |
+| A–B–A / A–B–C | Off-diagonal similarity separates | The opening two peak bands match across clips |
 
-The interface should publish the expected change, expected invariant, numerical tolerance and observed value. That turns the differentiator into something anyone can try to falsify.
+For recurrence, the two clips share the first two sections. The test checks their peak bands at 1 s and 3 s, then compares similarity to the opening at 5 s.
 
 ## Science architecture before new claims
 
-The current 50 Hz analysis schedule runs on the browser main thread. After a stall, the timer can read the same latest `AnalyserNode` window into more than one nominal history step. It is honest to call that cadence nominal; it is not honest to call it sample accurate.
+Frame-by-frame film export now uses a fixed 960-sample hop in a worker at 48 kHz. Live analysis still schedules its 50 Hz reads on the browser main thread. After a stall, the timer can read the same latest `AnalyserNode` window into more than one nominal history step. It is honest to call that cadence nominal; it is not honest to call it sample accurate.
 
 The next architecture should use AudioWorklet acquisition, a fixed-hop custom STFT and worker/WASM analysis, with the current `AnalyserNode` path retained as a fallback. Every fixture and threshold must be re-baselined after that change.
 

@@ -1,3 +1,4 @@
+import { createParticleRenderer, createSoftwareParticles } from "./particles";
 import type { FeatureFrame } from "@/lib/audio";
 import { FULLSCREEN_VERTEX_SHADER, SPECTRAL_FRAGMENT_SHADER } from "./shaders";
 import {
@@ -11,6 +12,8 @@ export type RendererKind = "webgl2" | "canvas2d";
 
 export interface SpectralRenderer {
   readonly kind: RendererKind;
+  previewPending?(): boolean;
+  markPreview?(): void;
   render(frame: FeatureFrame, settings: VisualSettings, time: number): void;
   reset(): void;
   dispose(): void;
@@ -70,9 +73,13 @@ function compileShader(
   return shader;
 }
 
-function createProgram(gl: WebGL2RenderingContext): WebGLProgram {
-  const vertex = compileShader(gl, gl.VERTEX_SHADER, FULLSCREEN_VERTEX_SHADER);
-  const fragment = compileShader(gl, gl.FRAGMENT_SHADER, SPECTRAL_FRAGMENT_SHADER);
+function createProgram(
+  gl: WebGL2RenderingContext,
+  vertexSource = FULLSCREEN_VERTEX_SHADER,
+  fragmentSource = SPECTRAL_FRAGMENT_SHADER,
+): WebGLProgram {
+  const vertex = compileShader(gl, gl.VERTEX_SHADER, vertexSource);
+  const fragment = compileShader(gl, gl.FRAGMENT_SHADER, fragmentSource);
   const program = gl.createProgram();
   if (!program) throw new Error("Unable to create a WebGL program.");
   gl.attachShader(program, vertex);
@@ -176,7 +183,9 @@ function rebuildChronologicalSimilarity(
 class WebGLSpectralRenderer implements SpectralRenderer {
   readonly kind = "webgl2" as const;
   private readonly gl: WebGL2RenderingContext;
+  private submitted: WebGLSync | null = null;
   private readonly program: WebGLProgram;
+  private readonly particles: ReturnType<typeof createParticleRenderer>;
   private readonly uniforms: UniformLocations;
   private readonly bands = new Float32Array(BAND_COUNT);
   private readonly chroma = new Float32Array(CHROMA_COUNT);
@@ -193,12 +202,13 @@ class WebGLSpectralRenderer implements SpectralRenderer {
       depth: false,
       desynchronized: true,
       powerPreference: "high-performance",
-      preserveDrawingBuffer: false,
+      preserveDrawingBuffer: true,
       stencil: false,
     });
     if (!gl) throw new Error("WebGL 2 is unavailable.");
     this.gl = gl;
     this.program = createProgram(gl);
+    this.particles = createParticleRenderer(gl, createProgram);
     this.uniforms = {
       resolution: requiredUniform(gl, this.program, "uResolution"),
       scene: requiredUniform(gl, this.program, "uScene"),
@@ -248,10 +258,29 @@ class WebGLSpectralRenderer implements SpectralRenderer {
     gl.disable(gl.BLEND);
   }
 
+  // Never block the analysis timer waiting for an overloaded GPU. If the
+  // preceding preview is still drawing, the next RAF will sample fresh data.
+  previewPending(): boolean {
+    if (!this.submitted) return false;
+    const gl = this.gl;
+    if (gl.clientWaitSync(this.submitted, 0, 0) === gl.TIMEOUT_EXPIRED) return true;
+    gl.deleteSync(this.submitted);
+    this.submitted = null;
+    return false;
+  }
+
+  markPreview(): void {
+    this.submitted = this.gl.fenceSync(this.gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+  }
+
   render(frame: FeatureFrame, settings: VisualSettings, time: number): void {
-    void time;
     const gl = this.gl;
     if (gl.isContextLost()) return;
+
+    if (settings.presentation === "performance") {
+      this.particles.render(frame, settings, time);
+      return;
+    }
 
     copyResampled(frame.bands, this.bands);
     copyResampled(frame.chroma, this.chroma);
@@ -380,6 +409,8 @@ class WebGLSpectralRenderer implements SpectralRenderer {
   }
 
   dispose(): void {
+    if (this.submitted) this.gl.deleteSync(this.submitted);
+    this.particles.dispose();
     this.gl.deleteTexture(this.similarityTexture);
     this.gl.deleteProgram(this.program);
   }
@@ -394,16 +425,21 @@ function cssColor(color: readonly [number, number, number], alpha = 1): string {
 class CanvasSpectralRenderer implements SpectralRenderer {
   readonly kind = "canvas2d" as const;
   private readonly context: CanvasRenderingContext2D;
+  private readonly particles: ReturnType<typeof createSoftwareParticles>;
   private readonly similarityData = new Float32Array(SIMILARITY_SIZE * SIMILARITY_SIZE);
 
   constructor(private readonly canvas: HTMLCanvasElement) {
     const context = canvas.getContext("2d", { alpha: false, desynchronized: true });
     if (!context) throw new Error("Canvas rendering is unavailable.");
     this.context = context;
+    this.particles = createSoftwareParticles(context);
   }
 
   render(frame: FeatureFrame, settings: VisualSettings, time: number): void {
-    void time;
+    if (settings.presentation === "performance") {
+      this.particles(frame, settings, time);
+      return;
+    }
     const context = this.context;
     const width = this.canvas.width;
     const height = this.canvas.height;
@@ -486,6 +522,11 @@ class CanvasSpectralRenderer implements SpectralRenderer {
     }
     context.stroke();
 
+    // Keep the envelope's glow off the measurement marks. When centroid
+    // and rolloff coincide, repeated blurred alpha blends also accumulate
+    // rounding error in the 8-bit Canvas backing store.
+    context.shadowBlur = 0;
+    context.shadowColor = cssColor(opticalSystem.signal, 0);
     const centroidX = frequencyBandPosition(frame, frame.spectralCentroidHz) * width;
     const rolloffX = frequencyBandPosition(frame, frame.spectralRolloffHz) * width;
     context.lineWidth = Math.max(1.5, width / 750);
@@ -772,6 +813,7 @@ export function createSpectralRenderer(canvas: HTMLCanvasElement): SpectralRende
       probe.height = 2;
       const probeRenderer = new WebGLSpectralRenderer(probe);
       probeRenderer.dispose();
+      probe.getContext("webgl2")?.getExtension("WEBGL_lose_context")?.loseContext();
       webglReady = true;
     } catch (error) {
       console.warn("WebGL renderer unavailable; using Canvas 2D safe mode.", error);

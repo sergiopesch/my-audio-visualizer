@@ -1,10 +1,9 @@
-import { access, mkdir } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 
 import { chromium } from "@playwright/test";
 
 const appUrl = process.env.AV01_CAPTURE_URL ?? "http://127.0.0.1:3000";
-const fixturePath = path.resolve("output/science-fixtures/motif-a-b-a-c.wav");
 const outputPath = path.resolve("output/playwright/av01-studio-readme.png");
 
 async function readPigmentStats(page) {
@@ -67,21 +66,17 @@ async function readPigmentStats(page) {
   }));
 }
 
-await access(fixturePath).catch(() => {
-  throw new Error(
-    `Missing ${fixturePath}. Run "npm run science:fixtures" before capturing the README frame.`,
-  );
-});
 await mkdir(path.dirname(outputPath), { recursive: true });
 
 const browser = await chromium.launch({
   headless: true,
+  executablePath: process.env.AV01_CHROMIUM,
   args: ["--autoplay-policy=no-user-gesture-required"],
 });
 
 try {
   const context = await browser.newContext({
-    viewport: { width: 1280, height: 720 },
+    viewport: { width: 1440, height: 900 },
     deviceScaleFactor: 1,
     colorScheme: "dark",
   });
@@ -94,9 +89,6 @@ try {
   page.on("pageerror", (error) => runtimeFailures.push(`page: ${error.message}`));
 
   await page.goto(appUrl, { waitUntil: "networkidle" });
-  await page.locator('input[type="file"]').setInputFiles(fixturePath);
-  await page.getByText("motif-a-b-a-c.wav", { exact: true }).first().waitFor();
-  await page.getByRole("radio", { name: "Recurrence Atlas" }).click();
   await page.getByRole("button", { name: "Play audio" }).click();
 
   await page.waitForFunction(() => {
@@ -104,10 +96,13 @@ try {
     if (!(canvas instanceof HTMLCanvasElement)) return false;
     return (
       canvas.dataset.analysisSource === "measured" &&
-      Number(canvas.dataset.similarityCount ?? 0) >= 43
+      canvas.dataset.sourceProvenance === "demo-track" &&
+      Number(canvas.dataset.peakLinear) > 0.01 &&
+      document.querySelector("audio").currentTime >= 1
     );
   });
 
+  await page.mouse.move(0, 0);
   const pigmentStats = await readPigmentStats(page);
   if (pigmentStats.coloredPixels < 100 || pigmentStats.ratioViolations > 0) {
     throw new Error(`README canvas violated the optical contract: ${JSON.stringify(pigmentStats)}`);

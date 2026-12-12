@@ -25,6 +25,7 @@ export interface CanvasRecorderOptions {
   canvasRef: RefObject<HTMLCanvasElement | null>;
   audioRef: RefObject<HTMLAudioElement | null>;
   sourceMode: RecorderSourceMode;
+  isPlaying: boolean;
   duration: number;
   getPlaybackTime: () => number;
   getCaptureStream: () => MediaStream | null;
@@ -92,6 +93,8 @@ interface RecorderSession extends PlaybackSnapshot {
   extension: string;
   duration: number;
   playbackStartTime: number;
+  playbackAttempt: number;
+  lastAdvanceAt: number;
   wallClockStart: number;
   visibilityPausedAt: number | null;
   visibilityPausedTotal: number;
@@ -124,6 +127,7 @@ const MIME_CANDIDATES: readonly MimeCandidate[] = [
 const RECORDER_TIMESLICE_MS = 1_000;
 const PROGRESS_INTERVAL_MS = 100;
 const STOP_EVENT_FALLBACK_MS = 2_000;
+const PLAYBACK_STALL_MS = 15_000;
 const MAX_RECORDING_SECONDS = 10 * 60;
 const MAX_ENCODED_BYTES = 256 * 1024 * 1024;
 
@@ -159,7 +163,8 @@ function errorMessage(error: unknown, fallback: string): string {
 }
 
 function extensionForMimeType(mimeType: string): string {
-  const normalized = mimeType.toLowerCase();
+  // A codec declaration (for example mp4a) is not the container.
+  const normalized = mimeType.split(";", 1)[0].toLowerCase();
   if (normalized.includes("mp4")) return "mp4";
   if (normalized.includes("matroska")) return "mkv";
   return "webm";
@@ -202,13 +207,17 @@ function removeSessionListeners(session: RecorderSession): void {
 }
 
 function restorePlaybackSnapshot(snapshot: PlaybackSnapshot): void {
-  if (snapshot.sourceMode !== "file") return;
+  // A render can temporarily enable a paused microphone or shared input.
+  // Leave an already active live input alone and restore muted ones on exit.
+  if (snapshot.sourceMode !== "file" && snapshot.wasPlaying) return;
 
   try {
     snapshot.controls.pause();
   } catch {
     // The source may have been detached while the recorder was shutting down.
   }
+
+  if (snapshot.sourceMode !== "file") return;
 
   try {
     snapshot.controls.seek(snapshot.originalTime);
@@ -224,6 +233,29 @@ function restorePlaybackSnapshot(snapshot: PlaybackSnapshot): void {
     });
   } catch {
     // Treat a synchronous play failure the same as a rejected play promise.
+  }
+}
+
+async function playForRecording(
+  session: RecorderSession,
+  fail: (session: RecorderSession, error: unknown) => void,
+): Promise<void> {
+  const attempt = ++session.playbackAttempt;
+  try {
+    const started = await session.controls.play();
+    if (started === false) {
+      throw new Error("Audio playback could not start for the recording.");
+    }
+  } catch (error) {
+    // Hiding the tab invalidates an in-flight play(). It can settle even
+    // after a new attempt or an entirely new recording has started.
+    if (
+      session.finalized ||
+      session.stopRequested ||
+      (session.sourceMode === "file" && session.visibilityPausedAt !== null) ||
+      session.playbackAttempt !== attempt
+    ) return;
+    fail(session, error);
   }
 }
 
@@ -290,6 +322,7 @@ export function useCanvasRecorder({
   canvasRef,
   audioRef,
   sourceMode,
+  isPlaying,
   duration,
   getPlaybackTime,
   getCaptureStream,
@@ -415,7 +448,7 @@ export function useCanvasRecorder({
   const failSession = useCallback(
     (session: RecorderSession, error: unknown) => {
       const message = errorMessage(error, "The recording could not continue.");
-      forceAbortSession(session, true);
+      forceAbortSession(session, session.restorePlayback);
       revokeDownloadUrl();
 
       if (mountedRef.current) {
@@ -530,14 +563,10 @@ export function useCanvasRecorder({
       }
 
       try {
-        if (session.recorder.state === "inactive") {
-          session.stopFallbackTimer = setTimeout(() => {
-            completeSession(session);
-          }, 0);
-          return;
-        }
-
-        session.recorder.stop();
+        // An inactive recorder may still have its final data and stop events
+        // queued. Give it the same grace period as an explicit stop.
+        if (session.recorder.state !== "inactive") session.recorder.stop();
+        if (session.finalized) return;
         session.stopFallbackTimer = setTimeout(() => {
           if (session.recorder.state === "inactive") {
             completeSession(session);
@@ -607,11 +636,9 @@ export function useCanvasRecorder({
           // A live source may not expose a meaningful playback clock.
         }
         const audioElement = audioRef.current;
-        const wasPlaying =
-          mode === "file" &&
-          audioElement !== null &&
-          !audioElement.paused &&
-          !audioElement.ended;
+        const wasPlaying = mode === "file"
+          ? audioElement !== null && !audioElement.paused && !audioElement.ended
+          : isPlaying;
 
         snapshot = {
           sourceMode: mode,
@@ -677,7 +704,9 @@ export function useCanvasRecorder({
           extension: selected.extension,
           duration: finiteTime(duration),
           playbackStartTime,
-          wallClockStart: clockNow(),
+          playbackAttempt: 0,
+          lastAdvanceAt: 0,
+          wallClockStart: 0,
           visibilityPausedAt: null,
           visibilityPausedTotal: 0,
           lastElapsed: 0,
@@ -708,7 +737,16 @@ export function useCanvasRecorder({
         };
         selected.recorder.onstop = () => {
           if (!session || session.finalized) return;
-          updateSessionMetrics(session);
+          if (!session.stopRequested) {
+            // A device or browser can end capture without a MediaRecorder
+            // error. Preserve the last chunk, but do not label a partial file
+            // as a successful full-length render.
+            const ended = session.sourceMode === "file" && session.audioElement?.ended;
+            const reachedEnd = updateSessionMetrics(session, ended);
+            if (!ended && !reachedEnd) {
+              session.completionNotice = "The browser ended capture early. This video contains a partial render.";
+            }
+          }
           completeSession(session);
         };
 
@@ -736,14 +774,15 @@ export function useCanvasRecorder({
           }
 
           if (session.visibilityPausedAt === null) return;
-          session.visibilityPausedTotal += Math.max(
-            0,
-            clockNow() - session.visibilityPausedAt,
-          );
-          session.visibilityPausedAt = null;
-
           requestAnimationFrame(() => {
-            if (!session || session.finalized || session.stopRequested) return;
+            if (
+              !session || session.finalized || session.stopRequested ||
+              document.hidden || session.visibilityPausedAt === null
+            ) return;
+            const now = clockNow();
+            session.visibilityPausedTotal += Math.max(0, now - session.visibilityPausedAt);
+            session.visibilityPausedAt = null;
+            session.lastAdvanceAt = now;
             try {
               if (session.recorder.state === "paused") session.recorder.resume();
             } catch (error) {
@@ -751,16 +790,7 @@ export function useCanvasRecorder({
               return;
             }
             if (session.sourceMode === "file") {
-              void session.controls.play().then((started) => {
-                if (started === false && session && !session.finalized) {
-                  failSession(
-                    session,
-                    new Error("Playback could not resume after returning to the export tab."),
-                  );
-                }
-              }).catch((error) => {
-                if (session && !session.finalized) failSession(session, error);
-              });
+              void playForRecording(session, failSession);
             }
           });
         };
@@ -770,6 +800,7 @@ export function useCanvasRecorder({
         // opening beat can be audible but absent from the video.
         selected.recorder.start(RECORDER_TIMESLICE_MS);
         session.wallClockStart = clockNow();
+        session.lastAdvanceAt = session.wallClockStart;
 
         if (mountedRef.current) {
           setViewState({
@@ -785,37 +816,33 @@ export function useCanvasRecorder({
         }
 
         session.progressTimer = setInterval(() => {
-          if (!session || session.finalized) return;
+          if (!session || session.finalized || session.visibilityPausedAt !== null) return;
+          const previousElapsed = session.lastElapsed;
           const reachedEnd = updateSessionMetrics(session);
           if (reachedEnd) {
             requestSessionStop(session, true);
-          } else if (
-            session.sourceMode !== "file" &&
-            session.lastElapsed >= MAX_RECORDING_SECONDS
-          ) {
+          } else if (session.sourceMode === "file") {
+            // A media interruption can pause playback without firing ended.
+            // Don't encode a frozen frame and silence until memory runs out.
+            const now = clockNow();
+            if (session.lastElapsed > previousElapsed) session.lastAdvanceAt = now;
+            const stalled = now - session.lastAdvanceAt >= PLAYBACK_STALL_MS;
+            if (session.lastElapsed > 0 && (session.audioElement?.paused || stalled)) {
+              if (!session.audioElement?.ended) {
+                session.completionNotice = "Playback was interrupted. This video contains a partial render.";
+              }
+              requestSessionStop(session, session.audioElement?.ended);
+            } else if (stalled) {
+              failSession(session, new Error("Playback stalled. Resume the track and try the render again."));
+            }
+          } else if (session.lastElapsed >= MAX_RECORDING_SECONDS) {
             session.completionNotice =
               "The live render reached the 10-minute browser-memory safety limit.";
             requestSessionStop(session);
           }
         }, PROGRESS_INTERVAL_MS);
 
-        try {
-          const playbackStarted = await controls.play();
-          if (playbackStarted === false) {
-            throw new Error("Audio playback could not start for the recording.");
-          }
-        } catch (error) {
-          if (sessionRef.current === session && !session.finalized) {
-            failSession(session, error);
-          }
-          return;
-        }
-
-        // A pending play() can settle after a cancel/source change. Re-apply the
-        // snapshot so that late playback cannot undo the requested cleanup.
-        if (session.finalized && session.restorePlayback) {
-          restorePlaybackSnapshot(session);
-        }
+        await playForRecording(session, failSession);
       } catch (error) {
         const message = errorMessage(error, "The recording could not start.");
 
@@ -850,6 +877,7 @@ export function useCanvasRecorder({
       forceAbortSession,
       getCaptureStream,
       getPlaybackTime,
+      isPlaying,
       pause,
       play,
       requestSessionStop,
@@ -867,7 +895,7 @@ export function useCanvasRecorder({
 
   const cancel = useCallback(() => {
     const session = sessionRef.current;
-    if (session) forceAbortSession(session, true);
+    if (session) forceAbortSession(session, session.restorePlayback);
     revokeDownloadUrl();
 
     if (mountedRef.current) {
@@ -876,14 +904,34 @@ export function useCanvasRecorder({
   }, [forceAbortSession, revokeDownloadUrl]);
 
   useEffect(() => {
-    if (previousSourceModeRef.current === sourceMode) return;
+    const previous = previousSourceModeRef.current;
+    if (previous === sourceMode) return;
     previousSourceModeRef.current = sourceMode;
 
     const session = sessionRef.current;
+    if (sourceMode === "none" && (previous === "system" || previous === "microphone")) {
+      // The browser's Stop sharing button ends the source independently of
+      // this dialog. Flush the recorder and preserve any existing download.
+      if (session) {
+        session.restorePlayback = false;
+        session.completionNotice ??= "The live input ended. You can download the video captured so far.";
+        requestSessionStop(session);
+      }
+      return;
+    }
     if (session) forceAbortSession(session, false);
     revokeDownloadUrl();
     setViewState(initialState());
-  }, [forceAbortSession, revokeDownloadUrl, sourceMode]);
+  }, [forceAbortSession, requestSessionStop, revokeDownloadUrl, sourceMode]);
+
+  useEffect(() => {
+    const session = sessionRef.current;
+    if (!session || session.stopRequested || isPlaying || sourceMode === "none") return;
+    if (session.sourceMode === "system" || session.sourceMode === "microphone") {
+      session.completionNotice = "Live audio was interrupted. You can download the video captured so far.";
+      requestSessionStop(session);
+    }
+  }, [isPlaying, requestSessionStop, sourceMode]);
 
   useEffect(() => {
     mountedRef.current = true;

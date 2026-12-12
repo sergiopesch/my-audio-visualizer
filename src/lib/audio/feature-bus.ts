@@ -170,11 +170,18 @@ function nowMilliseconds(): number {
   return Date.now();
 }
 
+/** The float read path needs only a sample rate, window shape and two
+ * snapshots. Older Web Audio nodes can still use the byte read path. */
+type AnalysisSource = AnalyserNode | (
+  Pick<AnalyserNode, "fftSize" | "frequencyBinCount" | "getFloatTimeDomainData" | "getFloatFrequencyData">
+  & { readonly context: Pick<BaseAudioContext, "sampleRate"> }
+);
+
 export class AudioFeatureBus implements FeatureBus {
   readonly mode: AudioFeatureMode;
   readonly frame: FeatureFrame;
 
-  private analyser: AnalyserNode | null;
+  private analyser: AnalysisSource | null;
   private readonly mutableFrame: MutableFeatureFrame;
   private readonly options: ResolvedOptions;
   private readonly timeDomain: Float32Array<ArrayBuffer>;
@@ -205,10 +212,10 @@ export class AudioFeatureBus implements FeatureBus {
   private similarityAccumulatorSeconds = 0;
   private _disposed = false;
 
-  constructor(analyser: AnalyserNode, options?: LiveFeatureBusOptions);
+  constructor(analyser: AnalysisSource, options?: LiveFeatureBusOptions);
   constructor(analyser: null, options: DemoFeatureBusOptions);
   constructor(
-    analyser: AnalyserNode | null,
+    analyser: AnalysisSource | null,
     options: LiveFeatureBusOptions | DemoFeatureBusOptions = {},
   ) {
     this.mode = options.mode ?? "live";
@@ -544,7 +551,7 @@ export class AudioFeatureBus implements FeatureBus {
       analyser.getFloatTimeDomainData(this.timeDomain);
     } else {
       const bytes = this.byteTimeDomain;
-      if (!bytes) return;
+      if (!bytes || !("getByteTimeDomainData" in analyser)) return;
       analyser.getByteTimeDomainData(bytes);
       for (let index = 0; index < bytes.length; index += 1) {
         this.timeDomain[index] = (bytes[index] - 128) / 128;
@@ -555,7 +562,7 @@ export class AudioFeatureBus implements FeatureBus {
       analyser.getFloatFrequencyData(frame.spectrumDb);
     } else {
       const bytes = this.byteFrequency;
-      if (!bytes) return;
+      if (!bytes || !("getByteFrequencyData" in analyser)) return;
       analyser.getByteFrequencyData(bytes);
       const minDb = analyser.minDecibels;
       const dbRange = analyser.maxDecibels - minDb;

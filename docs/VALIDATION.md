@@ -8,9 +8,86 @@ The core measurements below were recorded on 1 August 2026 against the scientifi
 
 Recorded environment: macOS 26.6 (`arm64`), Codex in-app browser runtime (browser build version/user agent not exposed by the validation harness), 1280 × 720 viewport, final `WEBGL2` renderer at approximately 60–63 FPS, with the Canvas 2D fallback also exercised earlier. The analysis `AudioContext` and separately decoded file-overview buffer both reported 44.1 kHz.
 
+## Production performance
+
+I used the 12 December Prism build as a baseline, then measured the same instruments after the playback and rendering changes. These are engineering measurements on a shared Linux machine with four CPU cores available. They are sensitive to system load.
+
+### Synthesis and rendering
+
+I timed each call to create a 48 kHz stereo WAV in a fresh Node 24.22.3 process. The table shows median elapsed milliseconds across three runs per version, with the order alternated. SHA-256 hashes matched for each pair of outputs. These timings exclude browser decoding, scheduling and audio-device startup.
+
+| Composition | Before (ms) | After (ms) |
+| --- | ---: | ---: |
+| Blue Hour | 477 | 332 |
+| Undertow | 310 | 153 |
+| Ember | 330 | 244 |
+| Afterimage | 327 | 164 |
+| Switchyard | 236 | 133 |
+| Icefall | 449 | 207 |
+
+The software raster benchmark used six warm-up and fourteen timed frames per case, repeated three times. It covered the five views at 720p, Prism Field at 720p and 1080p, and a 720p Field to Orbit dissolve. The equal-weight mean fell from 41.57 to 37.15 ms of CPU time per frame. At 1080p, Prism Field fell from 95.49 to 86.22 ms. All 480 frame comparisons preserved the RGBA bytes. These timings exclude audio analysis, video encoding and GPU performance.
+
+Replacing three TTF assets with WOFF2 reduced their combined size from 878,376 to 301,572 bytes. I compared glyph order, Unicode character mappings, horizontal metrics and the variable weight axis. The comparison covers file sizes before HTTP transfer encoding.
+
+### Browser measurements
+
+Run `npm run build`, then `npm run start` and, from another terminal, `npm run measure:studio`. [The measurement script](../scripts/measure-studio.mjs) opens a fresh page for each renderer and switches between four uncached tracks in order. It measures library click to the media element’s first playing event. After one second of audio it counts spectrum reads and frame submissions over 3.5 seconds. The analyser target is 50 reads per second. Submitted frames can differ from displayed frames. The 1280 × 720 window contains the controls as well as the rendering surface.
+
+I ran one pass per build with Chromium 156 on Linux using software graphics. Each pair shows the previous result followed by the release result. Across these eight selections the mean wait to start playback went from 2321 ms to 1092 ms. This small sample describes this machine. GPU speed, audio hardware and other workloads affect both cadence and latency.
+
+| Renderer | Track | Start (ms) | Analysis (Hz) | Frames/s | p95 gap (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| WebGL 2 | Undertow | 3989 → 754 | 7.5 → 12.3 | 15.3 → 12.3 | 74 → 110 |
+| WebGL 2 | Switchyard | 3923 → 2029 | 12.6 → 21.5 | 24.7 → 21.5 | 60 → 74 |
+| WebGL 2 | Icefall | 2899 → 1489 | 15.2 → 25.9 | 30.1 → 25.9 | 44 → 58 |
+| WebGL 2 | Blue Hour | 2503 → 1822 | 8.9 → 16.1 | 18.2 → 16.4 | 64 → 93 |
+| Canvas 2D | Undertow | 1315 → 350 | 21.5 → 28.8 | 27.2 → 28.2 | 50 → 48 |
+| Canvas 2D | Switchyard | 1109 → 881 | 43 → 37.4 | 29.9 → 30 | 40 → 38 |
+| Canvas 2D | Icefall | 1403 → 586 | 48.6 → 49.7 | 30 → 30 | 39 → 36 |
+| Canvas 2D | Blue Hour | 1430 → 828 | 45 → 32 | 29.9 → 30 | 39 → 39 |
+
+The WebGL runs sampled audio more often but submitted fewer frames on the software renderer. The studio now checks for overdue audio reads and limits queued GPU work. In a separate pass, turning off the WebGL low-latency hint improved Icefall’s 95th percentile gap to 45 ms but raised Switchyard’s to 91 ms. I kept the existing hint. These tests leave hardware-accelerated frame rates open.
+
+### Regression coverage
+
+Chromium runs on both WebGL 2 and the Canvas 2D fallback. The [input tests](../tests/e2e/input.spec.ts) simulate permission outcomes, use Web Audio oscillators to create actual media tracks, and exercise the browser recorder. They cover a 375 Hz input, a 6 kHz shared source, mute and resume, a stopped screen share, denial, video-only sharing, and a late permission grant after cancellation. Physical microphone behaviour and the operating system’s picker are separate checks.
+
+The [library tests](../tests/e2e/music.spec.ts) cover keyboard focus, touch, switching tracks, preserving a prior file across rejection or cancellation and avoiding downloads on paste. The [release checks](../tests/e2e/release.spec.ts) exercise WebGL program reuse, context restoration and measured playback. The [studio tests](../tests/e2e/visualizer.spec.ts) also check offline export cancellation, restart, inline video playback and download.
+
+## 12 December 2026 track library and link playback
+
+The five [library checks](../src/lib/audio/library.test.ts) read each synthesized stereo WAV, verify its level and boundaries and use numerical projections to check features such as the 34.65 Hz swell and the partial at 3,520 Hz. The [scene planner tests](../src/lib/audio/sound-map.test.ts) include channels with opposite polarity, unequal passages at 90 Hz, 6 kHz and 800 Hz, returning spectral balance, silence, cancellation and a 30-minute fixture. The unequal passages produced cuts at 7 and 18 seconds.
+
+A separate local HTTP origin served a 45-second MP3 crossfade of the five pieces with cross-origin access enabled. Pasting its URL into the studio opened the input with zero network requests to the audio host. Submitting it started measured playback. The estimated low, mid and high power shares rounded to 69%, 29% and 2%. The first version over-weighted isolated attacks. After checking the effect of sustained mixtures and decreasing the attack weight, the exported score used Auditory Field at 0 s, Tonal Orbit at 8.5 s, Temporal Scope at 17.5 s, Rhythm Lattice at 26.62 s and Temporal Scope at 35.69 s. These choices describe this mix and this decode. They do not certify a musical transcription.
+
+The downloaded JSON retained Prism, contained no signed link and rendered a 45-second MP4 at 30 fps with stereo AAC. The [import tests](../src/lib/audio/link.test.ts) use simulated HTTP responses to cover missing or false content lengths, extensionless links, URL redaction, playlists, malformed content, cancellations and timeouts. No external music service or protected stream is required for these checks.
+
+## 12 December 2026 studio and film checks
+
+The new Performance scenes use the same inputs as Analysis. Only the Analysis plots carry the fixed measurement mappings below. The [paired listening tests](EXPERIMENTS.md) describe their own offline sampling windows and tolerances.
+
+In Chromium 156 on Linux, a four-second local tone exported through the browser as VP9 with stereo Opus. The 1280 × 720 file contained 26 video frames on the cloud software GPU. Browser capture requests 30 fps, but the recorder can only encode frames that arrive. The PNG capture also measured 1280 × 720.
+
+The browser's **Frame by frame** path encoded the same four seconds as a 1280 × 720 WebM. FFprobe counted 120 VP9 frames at 30 fps and two Opus channels. Playback metadata reported 4.02 seconds including codec padding. Cancellation, restart, inline preview, download and switching back to real-time capture worked in Chromium. Separate synthetic left and right tones remained distinct after encoding.
+
+I also opened the eight-cue [Second Cut](Blue-Hour-Second-Cut.json) score with Blue Hour and rendered the entire track in Chromium. FFprobe counted all 1,500 VP9 frames at 1280 × 720 and 30 fps, with stereo Opus. The container duration was 50.02 seconds. I sought to 12 seconds in the studio preview and verified Tonal Orbit in the downloaded file.
+
+The [command-line renderer](../README.md#render-a-film-offline) produced H.264 at 30 fps with stereo AAC for all three frame shapes.
+
+| Input | Frame size | Duration | Video frames |
+| --- | ---: | ---: | ---: |
+| Blue Hour | 1600 × 900 | 50 s | 1,500 |
+| [Second Cut](Blue-Hour-Second-Cut.json) · eight saved cues | 1600 × 900 | 50 s | 1,500 |
+| 375 Hz test WAV | 900 × 1600 | 4 s | 120 |
+| Blue Hour excerpt | 1080 × 1080 | 1 s | 30 |
+
+The Canvas 2D particle renderer limits redraws to about 30 fps to reserve time for live analysis. A manual Performance run on the steady and jittered controls reported periodicity indices of 0.8294 and 0.2603 respectively after about 7.5 seconds. The steady candidate was 119.87 BPM-equivalent. These are observations from one run. Browser scheduling can change the readings. The automated control uses the Analysis plot.
+
 ## Automated evidence
 
-The release suite currently contains 51 deterministic tests across five unit-test files, plus five Chromium end-to-end tests:
+The studio suite contains 133 unit tests in 21 files and 22 Chromium journeys. The original release suite contained 51 deterministic tests across five unit-test files and five Chromium end-to-end tests. The current suite also checks the stereo demo, the five [offline comparison pairs](EXPERIMENTS.md), audition controls and playhead-based scene cues. The optical and scientific claims below concern the Analysis plots. Performance uses the same inputs for artistic interpretation.
+
+The original checks covered
 
 - 15 feature-bus tests for ERB layout, equal-RMS spectral separation, waveform descriptors, over-full-scale samples, polarity, peak-preserving high-frequency waveform reduction, chroma, tone-to-silence clearing, onset response, production-smoothed 120/200 BPM-equivalent periodicity, sustained-spectrum rejection, state identity and reset;
 - 16 scientific-analysis tests for ERB transforms, pitch-class folding, entropy, production-smoothed 90/120/180/200 BPM-equivalent periodicity, an aperiodic control, constant and sub-threshold envelope rejection, one-shot transient hysteresis and rolling recurrence;
@@ -43,9 +120,9 @@ The byte-level tests regenerate and verify these browser-library WAV files:
 | `reference-04-pulses-120-bpm-equivalent.wav` | `5cb0712a452790d298ad26a4337d8b68b4a4642a958915a4d419e22b0884a35f` |
 | `reference-05-a-b-a-c-recurrence.wav` | `bad24113217959364267d999fe134e0fce6a2a16df918e4a08890e0a32b861b6` |
 
-## Current optical and interface regression pass
+## August optical and interface regression pass
 
-The fixed optical system is now part of the executable contract rather than a style-guide promise. A recursive test rejects undeclared hexadecimal, comma- or space-form RGB, HSL, HWB, Lab/LCH, display-colour and named-pigment sources across first-party source, public assets and configuration; quieter tones must be alpha or `color-mix()` derivatives of black, electric blue and white. Shader highlight compression operates on one scalar intensity before multiplying the preserved pigment ratio, fixed reference geometry is composited afterward, and CSS brightness filters are prohibited. Rendered-pixel gates inspect both WebGL 2 and Canvas 2D output against the black/electric-blue/white mixture gamut; the reproducible README capture repeats the same check on a populated Recurrence Atlas before writing a lossless PNG. The landing journey also verifies the computed `#008CFF` action surface with black text, the two branded font families and the small-text light-surface roles.
+The fixed optical system in Analysis and the classic stage is part of the executable contract. Prism’s optional performance palette and library covers are artistic exceptions. A recursive test rejects undeclared hexadecimal, comma- or space-form RGB, HSL, HWB, Lab/LCH, display-colour and named-pigment sources across first-party source, public assets and configuration; quieter tones must be alpha or `color-mix()` derivatives of black, electric blue and white. Shader highlight compression operates on one scalar intensity before multiplying the preserved pigment ratio, fixed reference geometry is composited afterward, and CSS brightness filters are prohibited. Rendered-pixel gates inspect both WebGL 2 and Canvas 2D output against the black/electric-blue/white mixture gamut; the reproducible README capture repeats the same check on a populated Recurrence Atlas before writing a lossless PNG. The landing journey also verifies the computed `#008CFF` action surface with black text, the two branded font families and the small-text light-surface roles.
 
 The measured interface was repeated in the Codex in-app browser at 1280 × 720 and 390 × 844. The two-column desktop studio filled the viewport without document overflow. The mobile pass reported no horizontal overflow, transport before inspector, `object-fit: contain`, a 9:16 displayed ratio of `0.5625` against an intrinsic ratio of `0.5628`, and successful arrow-key scene changes. The browser console contained no warnings or errors. These checks approve the recorded layouts and interactions; they are not a substitute for the still-open cross-browser and assistive-technology matrix.
 
@@ -127,10 +204,10 @@ The committed regression matrix now covers production smoothing at 90, 120, 180 
 
 | Gate | Status on this candidate | Evidence boundary |
 | --- | --- | --- |
-| `AV01-VAL-001` deterministic numerical fixtures | **Pass** | 51/51 unit tests, including production-smoothed 90/120/180/200 BPM-equivalent cases, transient-gate adversarial controls, peak-preserving waveform reduction, built-in-reference synthesis and fixed-optical-system enforcement |
-| `AV01-VAL-002` signal-family fixtures | **Pass** | Nine offline fixtures plus five browser-library reference files, hash verification and two fixed-duration signal-control journeys within the five-test optimized Chromium suite |
+| `AV01-VAL-001` deterministic numerical fixtures | **Pass** | The 51 original unit tests remain in the 133-test suite, including production-smoothed 90/120/180/200 BPM-equivalent cases, transient-gate adversarial controls, peak-preserving waveform reduction, built-in-reference synthesis and fixed-optical-system enforcement |
+| `AV01-VAL-002` signal-family fixtures | **Pass** | Nine offline fixtures plus five browser-library reference files, hash verification and two fixed-duration signal-control journeys in the optimized Chromium suite |
 | `AV01-VAL-003` scene-contract routing | **Pass** | Non-overlapping feature declarations and WebGL block-isolation tests; Canvas routing exercised by optimized-browser signal gates against the same contract |
-| `AV01-VAL-004` browser integration | **Partial** | Local-file provenance, decoded rate, FFT/window disclosure, Canvas 2D and WebGL 2 passed in the recorded browser; system capture and microphone permission/settings were not exercised |
+| `AV01-VAL-004` browser integration | **Partial** | Local-file provenance, decoded rate, FFT/window disclosure, Canvas 2D and WebGL 2 passed in the recorded browser. December adds simulated microphone and system capture tests. OS permissions and physical inputs remain open |
 | `AV01-VAL-005` reset/seek/source lifecycle | **Pass** | Reset unit tests plus source, stop, replay-from-end and export restoration checks |
 | `AV01-VAL-006` export provenance | **Pass** | Full local-file WebGL render completed through the shared measured graph |
 | `AV01-VAL-007` long-session timing | **Not completed** | Timer/visibility behavior is bounded and documented in code, but hidden-tab behavior under sustained load and a defined long-duration run were not recorded for this candidate |

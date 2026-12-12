@@ -13,6 +13,8 @@
     "build": "next build",
     "docs:screenshot": "npm run science:fixtures && node scripts/capture-readme.mjs",
     "start": "next start",
+    "measure:studio": "node scripts/measure-studio.mjs",
+    "render:film": "node scripts/render-film.mjs",
     "science:fixtures": "node scripts/generate-science-fixtures.mjs",
     "science:fixtures:check": "node scripts/generate-science-fixtures.mjs --check",
     "lint": "eslint .",
@@ -25,6 +27,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "mediabunny": "1.66.7",
     "next": "^15.5.25",
     "react": "19",
     "react-dom": "19"

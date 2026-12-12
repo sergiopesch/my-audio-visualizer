@@ -1,199 +1,204 @@
-import type { ReactNode } from "react";
-import {
-  REFERENCE_SIGNALS,
-  type ReferenceSignalId,
-} from "@/lib/audio/reference-signals";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { REFERENCE_SIGNALS, type ReferenceSignalId } from "@/lib/audio/reference-signals";
+import { LIBRARY, type LibraryId } from "@/lib/audio/library-data";
+import { fetchAudioLink } from "@/lib/audio/link";
 import { findScene } from "@/lib/visualizer/types";
-import type { Telemetry } from "./VisualizerCanvas";
-import { Icon, SignalMark } from "./Icons";
+import { Icon } from "./Icons";
+import { TrackCover } from "./TrackCover";
 
 interface SourcePickerProps {
-  preview: ReactNode;
-  telemetry: Telemetry;
-  demoPaused: boolean;
-  busy: boolean;
-  loadingReference: ReferenceSignalId | null;
-  error: string | null;
-  onToggleDemo: () => void;
+  startingLink: string;
+  primeAudio: () => Promise<boolean>;
   onChooseFile: () => void;
+  onChooseTrack: (id: LibraryId | "blueHour") => void;
+  onChooseSecondCut: () => void;
+  onChooseLink: (file: File) => void;
+  onSystem: () => void;
+  onStop?: () => void;
   onChooseReference: (id: ReferenceSignalId) => void;
-  onSystemCapture: () => void;
-  onMicrophone: () => void;
+}
+
+const TRACKS = [
+  { id: "blueHour", title: "Blue Hour", bpm: 96, duration: 50, energy: 3,
+    focus: "Full spectrum", description: "Twenty bars of bass, percussion and glassy keys." },
+  ...LIBRARY,
+] as const;
+
+function progressLabel(loaded: number, total: number | null) {
+  if (total) return Math.round(loaded / total * 100) + "%";
+  return (loaded / 1048576).toFixed(1) + " MiB";
 }
 
 export function SourcePicker({
-  preview,
-  telemetry,
-  demoPaused,
-  busy,
-  loadingReference,
-  error,
-  onToggleDemo,
-  onChooseFile,
-  onChooseReference,
-  onSystemCapture,
-  onMicrophone,
+  startingLink, primeAudio, onChooseFile, onChooseTrack, onChooseSecondCut,
+  onChooseLink, onChooseReference, onStop, onSystem,
 }: SourcePickerProps) {
-  const loadingSignal = loadingReference
-    ? REFERENCE_SIGNALS.find((signal) => signal.id === loadingReference) ?? null
-    : null;
+  const [showReferences, setShowReferences] = useState(false);
+  const [link, setLink] = useState(startingLink);
+  const [error, setError] = useState("");
+  const [progress, setProgress] = useState("");
+  const linkRef = useRef<HTMLInputElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const previousViewRef = useRef(showReferences);
+  const requestRef = useRef<AbortController | null>(null);
+  const downloading = Boolean(progress);
+  useEffect(() => () => requestRef.current?.abort(), []);
+
+  // The reference list replaces the track list inside the same native dialog.
+  useLayoutEffect(() => {
+    if (previousViewRef.current !== showReferences) toggleRef.current?.focus();
+    previousViewRef.current = showReferences;
+  }, [showReferences]);
+
+  // Wait until the download lock is lifted and the error text is associated.
+  useLayoutEffect(() => {
+    if (error) linkRef.current?.focus();
+  }, [error]);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (requestRef.current) return;
+    const controller = new AbortController();
+    requestRef.current = controller;
+    const { signal } = controller;
+    setError("");
+    setProgress("Connecting…");
+    try {
+      const [ready, file] = await Promise.all([
+        primeAudio(),
+        fetchAudioLink(link, {
+          signal,
+          onProgress: (loaded, total) => {
+            if (!signal.aborted) setProgress(progressLabel(loaded, total));
+          },
+        }),
+      ]);
+      if (ready && !signal.aborted) onChooseLink(file);
+    } catch (reason) {
+      if (!signal.aborted) {
+        setError(reason instanceof Error ? reason.message : "Could not open the link.");
+      }
+    } finally {
+      if (requestRef.current === controller) {
+        requestRef.current = null;
+        setProgress("");
+      }
+    }
+  }
+
+  function cancel() {
+    requestRef.current?.abort();
+    requestRef.current = null;
+    setProgress("");
+  }
+
+  if (showReferences) {
+    return (
+      <div className="track-picker reference-picker">
+        <button type="button" ref={toggleRef} onClick={() => setShowReferences(false)}>
+          <Icon name="arrow-left" /><strong>Back to tracks</strong>
+        </button>
+        <h3>Reference signals</h3>
+        {REFERENCE_SIGNALS.map((signal) => {
+          const scene = findScene(signal.scene);
+          return (
+            <button
+              key={signal.id}
+              type="button"
+              onClick={() => onChooseReference(signal.id)}
+              aria-label={`Open ${signal.name} in ${scene.name}`}
+            >
+              <span>0{signal.index + 1}</span>
+              <strong>{signal.name}</strong>
+              <small>{scene.shortName}</small>
+            </button>
+          );
+        })}
+        <p>These short tests open in Analysis. Press Play to hear each change.</p>
+      </div>
+    );
+  }
 
   return (
-    <main className="entry-shell" id="top" aria-busy={busy}>
-      {busy ? (
-        <p className="sr-only" role="status" aria-live="polite">
-          {loadingSignal
-            ? `Generating ${loadingSignal.name} locally.`
-            : "Preparing the local audio source."}
-        </p>
-      ) : null}
-      <header className="entry-header">
-        <a className="wordmark" href="#top" aria-label="AV/01 home">
-          <SignalMark size={30} />
-          <span>AV / 01</span>
-        </a>
-        <div className="entry-status" aria-label="Application status">
-          <span className="status-pip" />
-          LOCAL SIGNAL LAB
+    <div className="track-library">
+      <form noValidate onSubmit={submit}>
+        <div className="link-row">
+          <label>
+            <Icon name="link" size={23} />
+            <input
+              ref={linkRef} type="url" aria-label="Audio link" placeholder="Paste a direct audio link"
+              enterKeyHint="go"
+              spellCheck={false} autoComplete="off" autoCapitalize="none"
+              readOnly={downloading} value={link} aria-invalid={Boolean(error)}
+              aria-describedby={error ? "link-error" : "link-hint"}
+              onChange={(event) => { setLink(event.target.value); setError(""); }}
+            />
+          </label>
+          <button
+            type={downloading ? "button" : "submit"}
+            onClick={downloading ? (event) => { event.preventDefault(); cancel(); } : undefined}
+          >
+            {downloading ? "Cancel" : <>Visualize <Icon name="arrow-right" size={24} /></>}
+          </button>
         </div>
-      </header>
-
-      <section className="entry-hero" aria-labelledby="entry-title">
-        <div className="entry-copy">
-          <p className="eyebrow">A SCIENTIFICALLY GROUNDED VISUAL INSTRUMENT</p>
-          <h1 id="entry-title">
-            Five views.
-            <br />
-            <em>One signal.</em>
-          </h1>
-          <p className="entry-deck">
-            Explore spectrum, pitch class, waveform, onset periodicity and
-            self-similarity while keeping each representation distinct. Each view
-            states what it measures—and what it does not infer.
-          </p>
-
-          <div className="source-actions" aria-label="Choose your own audio source">
-            <button
-              className="source-primary"
-              type="button"
-              onClick={onChooseFile}
-              disabled={busy}
-            >
-              <Icon name="upload" size={18} />
-              OPEN AUDIO
+        <div className="link-hint">
+          <span id="link-hint">
+            {downloading ? (
+              <><span role="status">Downloading</span> · {progress}</>
+            ) : "MP3, WAV, FLAC or another direct audio file."}
+          </span>
+          <button type="button" onClick={onChooseFile} disabled={downloading}>
+            <Icon name="folder" />Open audio
+          </button>
+        </div>
+        {error && <div role="alert" id="link-error">
+          <span>{error}</span>
+          {error.includes("System") && <button type="button" onClick={onSystem}>
+            <Icon name="screen" size={18} />System
+          </button>}
+        </div>}
+      </form>
+      <div className="library-grid library-head" aria-hidden="true">
+        <span>Track</span><span>Frequency focus</span><span>Energy</span><span>Time</span>
+      </div>
+      <div className="library-list" role="group" aria-label="Built-in tracks">
+        {TRACKS.map((track) => {
+          const seconds = Math.round(track.duration);
+          return (
+            <button key={track.id} type="button" disabled={downloading}
+              className="library-grid library-row"
+              onClick={() => onChooseTrack(track.id)}
+              aria-label={"Play " + track.title}
+              aria-describedby={`description-${track.id}`}
+              title={track.description}>
+              <span className="sr-only" id={`description-${track.id}`}>
+                {track.focus}. {track.bpm} BPM. Energy {track.energy} of 5. {seconds} seconds. {track.description}
+              </span>
+              <span className="library-play"><Icon name="play" size={19} /></span>
+              <TrackCover id={track.id} />
+              <span className="library-name"><strong>{track.title}</strong>
+                <small>{track.bpm} BPM<span>{track.focus}</span></small>
+              </span>
+              <span className="library-focus">{track.focus}</span>
+              <span className="library-energy" title={"Musical energy " + track.energy + " of 5"}>
+                {[1, 2, 3, 4, 5].map(step => <i key={step} data-active={step <= track.energy} />)}
+              </span>
+              <time>0:{String(seconds).padStart(2, "0")}</time>
             </button>
-            <button type="button" className="source-secondary" onClick={onSystemCapture} disabled={busy}>
-              <Icon name="screen" size={17} />
-              SYSTEM
-            </button>
-            <button type="button" className="source-secondary" onClick={onMicrophone} disabled={busy}>
-              <Icon name="mic" size={17} />
-              MIC
-            </button>
-          </div>
-
-          {error ? (
-            <p className="inline-error" role="alert">
-              {error}
-            </p>
-          ) : (
-            <p className="privacy-note">NO UPLOADS · BUILT-IN REFERENCES · LOCAL PROCESSING</p>
-          )}
-        </div>
-
-        <div className="entry-preview-column">
-          <div className="preview-heading">
-            <span>LIVE PREVIEW</span>
-            <span>{telemetry.renderer.toUpperCase()}</span>
-          </div>
-          <div className="entry-preview-frame">
-            {preview}
-            <div className="preview-label preview-label-top">
-              <span>SYNTHETIC FEATURE PREVIEW</span>
-              <span>NOT A MEASUREMENT</span>
-            </div>
-            <div className="preview-label preview-label-bottom">
-              <span>{demoPaused ? "HELD" : `${String(Math.round(telemetry.fps)).padStart(2, "0")} FPS`}</span>
-              <button
-                type="button"
-                className="preview-demo-toggle"
-                onClick={onToggleDemo}
-                aria-label={demoPaused ? "Play demo visualization" : "Pause demo visualization"}
-              >
-                <Icon name={demoPaused ? "play" : "pause"} size={12} />
-                <span>{demoPaused ? "PLAY" : "PAUSE"}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section className="reference-library" aria-labelledby="reference-title">
-        <div className="reference-intro">
-          <div>
-            <p className="eyebrow">CONTROLLED AUDIO REFERENCES</p>
-            <h2 id="reference-title">Start with a known change.</h2>
-          </div>
-          <p>
-            Five deterministic PCM signals are generated in your browser. Choose
-            one to open the matching view, then listen and compare the expected
-            visual response.
-          </p>
-        </div>
-
-        <ol className="reference-grid">
-          {REFERENCE_SIGNALS.map((signal) => {
-            const scene = findScene(signal.scene);
-            const loading = loadingReference === signal.id;
-            return (
-              <li key={signal.id}>
-                <button
-                  type="button"
-                  className="reference-card"
-                  onClick={() => onChooseReference(signal.id)}
-                  disabled={busy}
-                  aria-busy={loading || undefined}
-                  aria-label={loading
-                    ? `Generating ${signal.name}`
-                    : `Open ${signal.name} in ${scene.name}`}
-                >
-                  <span className="reference-meta">
-                    <span>{String(signal.index + 1).padStart(2, "0")}</span>
-                    <span>{scene.shortName}</span>
-                  </span>
-                  <strong>{signal.name}</strong>
-                  <small>{signal.signal}</small>
-                  <span className="reference-watch">
-                    <i aria-hidden="true" />
-                    {signal.watchFor}
-                  </span>
-                  <span className="reference-action">
-                    <span>00:{String(signal.durationSeconds).padStart(2, "0")}</span>
-                    <span>{loading ? "GENERATING…" : "OPEN SIGNAL →"}</span>
-                  </span>
-                </button>
-              </li>
-            );
-          })}
-        </ol>
-
-        <p className="reference-disclaimer">
-          The methods are literature-backed and internally tested. The examples
-          demonstrate implementation behavior; they are not peer review,
-          perceptual proof or calibrated measurement.
-        </p>
-      </section>
-
-      <footer className="entry-footer">
-        <span>AV / 01 · BROWSER-NATIVE AUDIO ANALYSIS</span>
-        <a
-          href="https://github.com/sergiopesch/my-audio-visualizer/blob/main/docs/SCIENCE.md"
-          target="_blank"
-          rel="noreferrer"
-        >
-          METHODS, SOURCES &amp; LIMITS ↗
-        </a>
-      </footer>
-    </main>
+          );
+        })}
+      </div>
+      <div className="library-foot">
+        <button type="button" disabled={downloading} onClick={onChooseSecondCut}>
+          <Icon name="sequence" /><span>Blue Hour · Second Cut</span>
+        </button>
+        {onStop && <button type="button" disabled={downloading} onClick={onStop}>
+          <Icon name="stop" size={17} /> Stop audio
+        </button>}
+        <button type="button" ref={toggleRef} disabled={downloading} onClick={() => setShowReferences(true)}>
+          Reference signals <Icon name="chevron" size={16} />
+        </button>
+      </div>
+    </div>
   );
 }
