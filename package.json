@@ -28,7 +28,7 @@
   },
   "dependencies": {
     "mediabunny": "1.66.7",
-    "next": "^15.5.25",
+    "next": "^15.5.29",
     "react": "19",
     "react-dom": "19"
   },

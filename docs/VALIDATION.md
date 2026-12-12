@@ -70,6 +70,8 @@ In Chromium 156 on Linux, a four-second local tone exported through the browser 
 
 The browser's **Frame by frame** path encoded the same four seconds as a 1280 × 720 WebM. FFprobe counted 120 VP9 frames at 30 fps and two Opus channels. Playback metadata reported 4.02 seconds including codec padding. Cancellation, restart, inline preview, download and switching back to real-time capture worked in Chromium. Separate synthetic left and right tones remained distinct after encoding.
 
+I rendered Undertow from the track library at 1280 × 720 and sought to the midpoint in the browser. FFprobe counted all 720 VP9 frames at 30 fps with successive timestamps 33 or 34 ms apart. The WebM duration was 24.02 seconds with stereo Opus. Decoding the exported audio at 48 kHz and averaging the two channels gave a 34.65 Hz amplitude of 0.225 from 0.5 to 2.5 seconds using the [library test’s single-frequency projection](../src/lib/audio/library.test.ts). That exceeds the original WAV test’s 0.16 threshold. This check covers the opening bass swell. Opus is lossy.
+
 I also opened the eight-cue [Second Cut](Blue-Hour-Second-Cut.json) score with Blue Hour and rendered the entire track in Chromium. FFprobe counted all 1,500 VP9 frames at 1280 × 720 and 30 fps, with stereo Opus. The container duration was 50.02 seconds. I sought to 12 seconds in the studio preview and verified Tonal Orbit in the downloaded file.
 
 The [command-line renderer](../README.md#render-a-film-offline) produced H.264 at 30 fps with stereo AAC for all three frame shapes.
